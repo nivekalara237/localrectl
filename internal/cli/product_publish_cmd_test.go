@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -79,7 +80,7 @@ func TestPublishCommand(t *testing.T) {
 	if r.err != nil {
 		t.Fatalf("%v\nstderr: %s", r.err, r.stderr)
 	}
-	if r.stdout != "billing 1.2.0: PUBLISHED, 3 files (17 B)\n" {
+	if !regexp.MustCompile(`^billing 1\.2\.0: PUBLISHED, 3 files \(17 B\) in \d+ms\n$`).MatchString(r.stdout) {
 		t.Errorf("stdout = %q", r.stdout)
 	}
 	want := []string{
@@ -89,7 +90,7 @@ func TestPublishCommand(t *testing.T) {
 	if !slices.Equal(srv.sent(), want) {
 		t.Errorf("sent %v", srv.sent())
 	}
-	if !strings.Contains(r.stderr, "[3/3] registry.yaml  14 B  ✓") {
+	if !finalLine("[3/3] registry.yaml", "14 B", "✓").MatchString(r.stderr) {
 		t.Errorf("stderr = %q", r.stderr)
 	}
 }
@@ -107,6 +108,10 @@ func TestPublishCommandJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil {
 		t.Fatalf("%v: %q", err, r.stdout)
 	}
+	if got.DurationMs == nil {
+		t.Errorf("no duration_ms: %s", r.stdout)
+	}
+	got.DurationMs = nil
 	if want := (summary{Total: 3, TotalSize: 17, Status: "PUBLISHED", Version: "1.2.0", Product: "billing"}); got != want {
 		t.Errorf("summary = %+v, want %+v", got, want)
 	}
@@ -177,7 +182,8 @@ func TestPublishCommandFlags(t *testing.T) {
 		want string
 	}{
 		{"if-exists", []string{"--if-exists", "always"}, `--if-exists must be fail or skip, not "always"`},
-		{"parallel", []string{"--parallel", "0"}, "--parallel must be 1 or more, not 0"},
+		{"parallel", []string{"--parallel", "0"}, "--parallel must be between 1 and 16, not 0"},
+		{"parallel too high", []string{"--parallel", "17"}, "--parallel must be between 1 and 16, not 17"},
 		{"changelog", []string{"--changelog-file", filepath.Join(dir, "none.md")}, "the changelog file " + filepath.Join(dir, "none.md") + " does not exist"},
 		{"product card", []string{"--product-file", filepath.Join(dir, "none.yaml")}, "the product card file " + filepath.Join(dir, "none.yaml") + " does not exist"},
 		{"empty product card", []string{"--product-file", ""}, "the product card is required: pass --product-file"},
@@ -429,5 +435,35 @@ func TestPublishCommandExcludeErrors(t *testing.T) {
 	}
 	if len(srv.sent()) != 0 {
 		t.Errorf("sent %v", srv.sent())
+	}
+}
+
+func TestPublishCommandRelativeRoot(t *testing.T) {
+	dir := isolate(t)
+	srv := newFullServer(t, http.StatusNotFound)
+	write(t, filepath.Join(dir, "ctx", "lr", "a.txt"), "a")
+	productCard := write(t, filepath.Join(dir, "registry.yaml"), "name: billing\n")
+
+	r := publish(t, srv.URL, "--root", filepath.Join("ctx", "lr"), "--product-file", productCard, "--version", "1.2.0")
+	if r.err != nil {
+		t.Fatalf("%v\nstderr: %s", r.err, r.stderr)
+	}
+	if !slices.Contains(srv.sent(), "PUT /billing/artifacts/1.2.0/files/a.txt") || strings.Contains(r.stderr, "file skipped") {
+		t.Errorf("sent %v\nstderr: %s", srv.sent(), r.stderr)
+	}
+}
+
+func TestPublishCommandNothingToPublish(t *testing.T) {
+	isolate(t)
+	srv := newFullServer(t, http.StatusNotFound)
+	_, productCard := publishDir(t)
+	empty := t.TempDir()
+
+	r := publish(t, srv.URL, "--root", empty, "--product-file", productCard, "--version", "1.2.0")
+	if r.err == nil || !strings.Contains(r.err.Error(), "no file to publish in "+empty) {
+		t.Errorf("err = %v", r.err)
+	}
+	if len(srv.sent()) != 0 {
+		t.Errorf("sent %v with nothing to publish", srv.sent())
 	}
 }

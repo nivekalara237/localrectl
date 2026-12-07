@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -169,9 +170,9 @@ func TestDownloadDefaultArchive(t *testing.T) {
 		t.Errorf("%s = %q", name, got)
 	}
 	realDir, _ := filepath.EvalSymlinks(dir)
-	want := fmt.Sprintf("billing 1.2.0: 1 files (%d B) in %s\n", len(content), realDir)
-	if got := strings.Replace(r.stdout, dir, realDir, 1); got != want {
-		t.Errorf("stdout = %q, want %q", r.stdout, want)
+	want := regexp.MustCompile(fmt.Sprintf(`^billing 1\.2\.0: 1 files \(%d B, \d+ms\) in %s\n$`, len(content), regexp.QuoteMeta(realDir)))
+	if got := strings.Replace(r.stdout, dir, realDir, 1); !want.MatchString(got) {
+		t.Errorf("stdout = %q, want %s", r.stdout, want)
 	}
 	if !strings.Contains(r.stderr, "[1/1] "+name) {
 		t.Errorf("stderr = %q", r.stderr)
@@ -311,7 +312,7 @@ func TestDownloadExistingFile(t *testing.T) {
 
 	write(t, filepath.Join(dir, "README.md"), "readme")
 	r := download(t, srv.URL, "--file", "README.md")
-	if r.err != nil || !strings.Contains(r.stderr, "README.md  6 B  already up to date") {
+	if r.err != nil || !regexp.MustCompile(`README\.md +6 B  already up to date`).MatchString(r.stderr) {
 		t.Errorf("err = %v, stderr = %q", r.err, r.stderr)
 	}
 	if len(srv.fileRequests()) != 0 {
@@ -356,7 +357,7 @@ func TestDownloadDryRun(t *testing.T) {
 	if len(srv.fileRequests()) != 0 {
 		t.Errorf("downloaded %v", srv.fileRequests())
 	}
-	if !strings.Contains(r.stderr, "checksums.txt  0 B  sha256 unknown (not downloaded: dry run)") ||
+	if !regexp.MustCompile(`checksums\.txt +0 B  sha256 unknown \(not downloaded: dry run\)`).MatchString(r.stderr) ||
 		!strings.HasSuffix(r.stdout, "(dry run)\n") {
 		t.Errorf("stdout = %q\nstderr = %q", r.stdout, r.stderr)
 	}

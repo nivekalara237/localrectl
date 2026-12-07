@@ -1,0 +1,105 @@
+# localrectl
+
+> `localrectl` is the command-line client of local-registry, a private server that stores the versions of internal deliverables (binaries, archives, any file). It reads products, versions and releases, downloads and checks files, validates product cards, and publishes new versions. Reading needs no token; publishing needs an upload token.
+
+Usage: `localrectl <command> [args] [flags]`. Every command accepts `--help`.
+
+Rules for agents:
+
+- Use `-o json` to parse a result. The result is on stdout; progress bars, logs and errors are on stderr.
+- Never pass the upload token on the command line: set `LOCAL_REGISTRY_UPLOAD_TOKEN`. `localrectl` never prints it.
+- Use `--dry-run` on `publish` and `download` to see what would happen without sending or writing anything.
+- Exit codes: `0` success, `1` failure (or the value of `--exit-code`), `2` bad use of the command (unknown flag, missing argument, wrong setting).
+- `latest` is accepted as a version by `release` and `download`.
+- A published version never changes: publishing it again fails with "already published", unless `--if-exists skip`.
+
+## Configuration
+
+Each setting comes, by priority, from a flag, an environment variable, the config file (`--config`, else `config`, `config.yaml` or `config.yml` in `/etc/localrectl/`, `~/.lr/`, then the current folder), then the default.
+
+- `--server-url` / `LOCAL_REGISTRY_URL` / `server.url`: server address, default `http://localhost:8077`
+- `LOCAL_REGISTRY_UPLOAD_TOKEN` / `server.upload-token`: upload token, needed only by `publish`
+- `--server-ca-file` / `LOCAL_REGISTRY_CA_FILE` / `server.ca-file`: CA certificate for an internal HTTPS server
+- `-o, --output text|json` / `LOCAL_REGISTRY_OUTPUT`
+- `-v, --verbose`, `-q, --quiet`, `--no-color`
+- `--timeout` (seconds, default 300), `--retries` (default 3), `--exit-code` (default 1)
+- `localrectl config` prints the settings in use and where each one comes from
+
+## Commands
+
+- `ping`: check that the server answers (`GET /healthz`). JSON: `{"url", "status", "latency_ms", "token_set"}`.
+- `products`: list every product, all pages read. JSON: `{"products": [...]}`.
+- `products search`: search the products, one page at a time. Flags: `-Q, --query`, `-k, --keyword` (repeatable), `-l, --label key=value` (repeatable), `--owner`, `--license`, `--deprecated[=false]`, `--prerelease[=false]`, `--updated-since DATE`, `--sort`, `--limit`, `-c, --cursor`, `--all`. JSON: `{"products": [...], "next": "<cursor>"}`, `next` only when a page follows.
+- `versions <product>`: list the versions of a product. `--prerelease` adds the prereleases. JSON: an array of `{"version", "tag", "publishedAt", "securityUpdates", "deprecated", "prerelease"}`.
+- `release <product> <version|latest>`: print the `release.json` of a version: its `artifacts` (`name`, `kind`, `format`, `os`, `arch`, `size`, `sha256`, `url`, `signature`, `certificate`) and its `checksums` file.
+- `validate <registry.yaml>`: check a product card against the server's schema. `--artifacts dist/artifacts.json` also checks a goreleaser `artifacts.json`. JSON: `{"product": {"status", "mistakes": [{"key", "message"}]}, "artifacts": {...}}`.
+- `download <product> [version]`: download files of a version (default `latest`) and check each sha256. See below.
+- `publish <product>`: send the files of a new version, then publish it. See below.
+- `config`, `version`, `completion bash|zsh|fish|powershell`.
+
+## download
+
+Selection, from the `release.json`:
+
+- `--file NAME` (repeatable): these files, by name
+- `--all`: every file, the checksums file included
+- `--os linux|darwin|macos|windows`, `--arch amd64|arm64|...`, `--kind archive|binary|package|file|source`: every matching file
+- none: the archive of this machine (zip on Windows, tar.gz elsewhere)
+
+`--all`, `--file` and the filters cannot be combined.
+
+Other flags:
+
+- `-d, --dir DIR`: destination folder, created if missing (default: current folder)
+- `--force`: replace a file or an extracted entry that differs. Without it, a different existing file fails; a file with the same sha256 is skipped (`up-to-date`)
+- `--extract`: extract the downloaded tar.gz or zip archives into `--dir`, keeping the archives; links and entries leading outside `--dir` are refused
+- `--no-verify`: skip the sha256 check
+- `--dry-run`
+- `--verify-signature`: verify the Sigstore signature of the release's checksums file with `cosign` (must be in `PATH`), then check each file against that signed file. It needs `--key PUBLIC_KEY`, or `--certificate-identity ID` (or `--certificate-identity-regexp RE`) with `--certificate-oidc-issuer URL`. The signature must be in the Rekor transparency log.
+
+JSON: `{"product", "version", "dir", "total_size", "dry_run", "signature_verified", "duration_ms", "files": [{"name", "kind", "size", "sha256", "path", "status", "verified", "extracted"}]}`. `status` is `downloaded`, `up-to-date` or `dry-run`. `duration_ms` is absent in dry run.
+
+```sh
+localrectl download billing-agent --extract -d /opt/billing-agent
+localrectl download billing-agent v1.2.0 --os linux --arch arm64 -o json
+localrectl download billing-agent --verify-signature --key cosign.pub
+```
+
+## publish
+
+Required: `--product-file registry.yaml`, and `--version X.Y.Z` (except for a goreleaser build whose `metadata.json` gives the version). Needs the upload token, except with `--dry-run`.
+
+Sources of the files:
+
+- a goreleaser build: `--goreleaser-dir dist`, or `--goreleaser-artifacts-file` and `--goreleaser-metadata-file`, or a root folder holding an `artifacts.json`
+- a folder: `-R, --root DIR` (default: current folder), every regular file in it; hidden files are never sent. A subfolder fails unless `--skip-subdirs` or `--compress-subdirs` (`--compress-type tar.gz|zip`)
+
+Other flags:
+
+- `--changelog-file F`: sent as `CHANGELOG.md`
+- `--exclude NAME` (repeatable), `--exclude-match 'PATTERN'`: files or subfolders of the root folder not to send; not allowed with a goreleaser build
+- `--latest`: make it the latest version
+- `--if-exists fail|skip`: when the version is already published, fail (default) or succeed without sending
+- `--parallel N`: send up to N files at the same time, 1 (default) to 16; the first failure stops the others and nothing is published
+- `--no-semver-standard`: accept a version such as `v1.2.0`
+- `--no-validate`: skip the local checks
+- `--dry-run`
+
+JSON: `{"total", "total_size", "status", "version", "product", "duration_ms"}`. `status` is `PUBLISHED`, `DRY-RUN` or `SKIPPED`. `duration_ms` is absent when nothing was sent (dry run).
+
+```sh
+localrectl publish billing-agent --root ./out --version 1.2.0 --product-file registry.yaml --dry-run
+localrectl publish billing-agent --goreleaser-dir dist --product-file registry.yaml --latest --if-exists skip
+```
+
+## Docs
+
+- [README](https://github.com/nivekalara237/localrectl/blob/master/README.md): install, configuration, every command with examples
+- [local-registry documentation](https://local-registry.nivekaa.com): the server, its API and the product card format
+- [local-registry repository](https://github.com/nivekalara237/local-registry)
+
+## Optional
+
+- [Releases](https://github.com/nivekalara237/localrectl/releases): binaries for Linux, macOS and Windows, with a checksums file
+- [Docker image](https://hub.docker.com/r/nivekalara237/localrectl): `docker run --rm -e LOCAL_REGISTRY_URL=... nivekalara237/localrectl ping`
+- [artifacts.json schema](https://local-registry.nivekaa.com/schemas/artifacts.schema.json)
