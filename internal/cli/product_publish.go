@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,17 +36,30 @@ type publishCmd struct {
 	pFlags  *publishFlags
 	pName   string
 
-	totalSize int64    // bytes uploaded so far
-	tmpDir    string   // the directory of the archives of --compress-subdirs, created at the first one
-	tmpPaths  []string // temporary files and directories, removed by tmpCleanup
+	totalSize atomic.Int64 // bytes uploaded so far
+	started   time.Time    // the start of the first upload
+	nameWidth int          // the width of the name column of the progress lines
+	tmpDir    string       // the directory of the archives of --compress-subdirs, created at the first one
+	tmpPaths  []string     // temporary files and directories, removed by tmpCleanup
+	board     *uploadBoard // the progress of the files sent at the same time, with --parallel
 }
 
 type summary struct {
-	Total     int    `json:"total"`
-	TotalSize int64  `json:"total_size"` // bytes uploaded
-	Status    string `json:"status"`
-	Version   string `json:"version"`
-	Product   string `json:"product"`
+	Total      int    `json:"total"`
+	TotalSize  int64  `json:"total_size"` // bytes uploaded
+	Status     string `json:"status"`
+	Version    string `json:"version"`
+	Product    string `json:"product"`
+	DurationMs *int64 `json:"duration_ms,omitempty"` // from the first upload to the answer of the publish; none when nothing was sent
+}
+
+// text returns the summary line of the text output, with the time when files were sent.
+func (s *summary) text() string {
+	line := fmt.Sprintf("%s %s: %s, %d files (%s)", s.Product, s.Version, s.Status, s.Total, humanBytes(s.TotalSize))
+	if s.DurationMs != nil {
+		line += " in " + humanDuration(time.Duration(*s.DurationMs)*time.Millisecond)
+	}
+	return line
 }
 
 type publishFlags struct {
@@ -92,6 +107,9 @@ var (
 	fail ifExists = "fail"
 	skip ifExists = "skip"
 )
+
+// maxParallel bounds --parallel, so one publish cannot flood the server.
+const maxParallel = 16
 
 const (
 	productPublishEndpoint = "%s/artifacts/%s/publish"
@@ -156,7 +174,8 @@ The files come from one of two places:
     one archive.
 
 The product card, --product-file, is checked against the rules of the server, then sent as
-registry.yaml. Every file is sent with its sha256, and the server checks it.
+registry.yaml. Every file is sent with its sha256, and the server checks it. --parallel sends
+several files at the same time; the first failure stops the others, and nothing is published.
 
 Publishing needs the upload token: set LOCAL_REGISTRY_UPLOAD_TOKEN, or server.upload-token in
 the config file. --dry-run shows what would be sent, sends nothing and needs no token.
@@ -212,8 +231,7 @@ A published version never changes: publishing it again fails with "already publi
 				return err
 			}
 			return p.Result(proceed, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "%s %s: %s, %d files (%s)\n", proceed.Product, proceed.Version,
-					proceed.Status, proceed.Total, humanBytes(proceed.TotalSize))
+				_, err := fmt.Fprintln(w, proceed.text())
 				return err
 			})
 		},
@@ -231,7 +249,7 @@ func setFlagSet(cmd *cobra.Command, pflags *publishFlags) {
 	flagSet.StringVarP(&pflags.root, "root", "R", "", "Directory of the files to send (default: the current directory)")
 	flagSet.StringVar(&pflags.changelog, "changelog-file", "", "Changelog to send with the version")
 	flagSet.StringVar((*string)(&pflags.ifExists), "if-exists", "", "When the version is already published: fail, or skip to succeed without sending anything")
-	flagSet.IntVar(&pflags.parallel, "parallel", 4, "Number of files sent at the same time")
+	flagSet.IntVar(&pflags.parallel, "parallel", 1, fmt.Sprintf("Number of files sent at the same time, from 1 to %d", maxParallel))
 	flagSet.BoolVar(&pflags.latest, "latest", false, "Also make this version the latest one of the product")
 	flagSet.BoolVar(&pflags.isNotSemverStandard, "no-semver-standard", false, "Accept a version that is not X.Y.Z or X.Y.Z-pre, such as v1.2.0")
 	flagSet.BoolVar(&pflags.dryRun, "dry-run", false, "Show what would be sent, without sending anything (no token needed)")
@@ -318,8 +336,8 @@ func (f *publishFlags) validateFlags(logger *slog.Logger, ctx context.Context, v
 		return config.Usage(fmt.Errorf("--if-exists must be fail or skip, not %q", f.ifExists))
 	}
 
-	if f.parallel < 1 {
-		return config.Usage(fmt.Errorf("--parallel must be 1 or more, not %d", f.parallel))
+	if f.parallel < 1 || f.parallel > maxParallel {
+		return config.Usage(fmt.Errorf("--parallel must be between 1 and %d, not %d", maxParallel, f.parallel))
 	}
 
 	if err := f.validateExcludes(); err != nil {
@@ -481,12 +499,12 @@ func (p *publishCmd) put(ctx context.Context, no, total int, name, path string) 
 		if err != nil {
 			return err
 		}
-		p.totalSize += info.Size()
-		_, _ = fmt.Fprintf(p.printer.Err, "[%d/%d] %s  %s  sha256 %s (not sent: dry run)\n", no, total, name,
+		p.totalSize.Add(info.Size())
+		_, _ = fmt.Fprintf(p.printer.Err, "%s  %10s  sha256 %s (not sent: dry run)\n", transferLabel(no, total, name, p.nameWidth),
 			humanBytes(info.Size()), checksum)
 		return nil
 	}
-	return p.httpUpload(ctx, fmt.Sprintf("[%d/%d] %s", no, total, name), name, path, checksum)
+	return p.httpUpload(ctx, transferLabel(no, total, name, p.nameWidth), name, path, checksum)
 }
 
 // httpUpload sends the file at path with a PUT to {product}/artifacts/{version}/files/{name},
@@ -509,7 +527,7 @@ func (p *publishCmd) httpUpload(ctx context.Context, label, name, path, checksum
 	}
 
 	endpoint := fmt.Sprintf(productUploadEndpoint, p.pName, p.pFlags.version, name)
-	progress := newProgressBar(p.printer.Err, label, p.printer.UseColor())
+	progress := p.progress(label)
 
 	resp, err := p.cfg.HttpClient().Put(ctx, endpoint, &httpclient.RequestOptions{
 		Headers: []httpclient.OptionParamItem{
@@ -535,9 +553,95 @@ func (p *publishCmd) httpUpload(ctx context.Context, label, name, path, checksum
 		}
 		return fmt.Errorf("upload %s: %w", name, refusal)
 	}
-	p.totalSize += info.Size()
+	p.totalSize.Add(info.Size())
 	progress.Done()
 	return nil
+}
+
+// sendAll sends uploads, --parallel at a time, and returns how many were sent. The first
+// failure stops the others: the files not started are not sent. One at a time, or in dry run,
+// the files are sent in order.
+func (p *publishCmd) sendAll(ctx context.Context, uploads []upload) (int, error) {
+	names := make([]string, len(uploads))
+	for index, u := range uploads {
+		names[index] = u.name
+	}
+	p.nameWidth = nameWidth(names)
+	if !p.pFlags.dryRun {
+		p.started = time.Now()
+	}
+
+	total := len(uploads)
+	workers := min(p.pFlags.parallel, total)
+	if workers <= 1 || p.pFlags.dryRun {
+		for index, u := range uploads {
+			if err := p.put(ctx, index+1, total, u.name, u.path); err != nil {
+				return index, err
+			}
+		}
+		return total, nil
+	}
+
+	var totalSize int64
+	for _, u := range uploads {
+		info, err := os.Stat(u.path)
+		if err != nil {
+			return 0, err
+		}
+		totalSize += info.Size()
+	}
+	// The client is created on its first use: once, before the uploads share it.
+	p.cfg.HttpClient()
+	p.board = newUploadBoard(p.printer.Err, p.printer.UseColor(), total, totalSize)
+	defer func() {
+		p.board.close()
+		p.board = nil
+	}()
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	jobs := make(chan int)
+	var sent atomic.Int64
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() {
+			for index := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				u := uploads[index]
+				if err := p.put(ctx, index+1, total, u.name, u.path); err != nil {
+					cancel(err)
+					continue
+				}
+				sent.Add(1)
+			}
+		})
+	}
+feed:
+	for index := range uploads {
+		select {
+		case jobs <- index:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	group.Wait()
+
+	if err := context.Cause(ctx); err != nil {
+		return int(sent.Load()), err
+	}
+	return total, nil
+}
+
+// progress returns the progress of the upload of one file: a line of the board with
+// --parallel, else a progress bar of its own.
+func (p *publishCmd) progress(label string) transferProgress {
+	if p.board != nil {
+		return p.board.track(label)
+	}
+	return newProgressBar(p.printer.Err, label, p.printer.UseColor())
 }
 
 // uploadToken returns the upload token, needed to upload a file and to publish a version.
@@ -686,7 +790,18 @@ func (p *publishCmd) isPublished(ctx context.Context) (bool, error) {
 func (p *publishCmd) skipped(ctx context.Context, sent int, reason error) *summary {
 	p.log.InfoContext(ctx, "the version is already published: nothing more sent (--if-exists skip)",
 		"product", p.pName, "version", p.pFlags.version, "reason", reason)
-	return &summary{Total: sent, TotalSize: p.totalSize, Status: "SKIPPED", Version: p.pFlags.version, Product: p.pName}
+	return p.summary("SKIPPED", sent)
+}
+
+// summary returns the summary of the publish: status, the count of files sent and, once the
+// uploads started, the time since.
+func (p *publishCmd) summary(status string, sent int) *summary {
+	sum := &summary{Total: sent, TotalSize: p.totalSize.Load(), Status: status, Version: p.pFlags.version, Product: p.pName}
+	if !p.started.IsZero() {
+		durationMs := time.Since(p.started).Milliseconds()
+		sum.DurationMs = &durationMs
+	}
+	return sum
 }
 
 func (p *publishCmd) publish(ctx context.Context) error {
@@ -760,6 +875,10 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !slices.ContainsFunc(uploads, func(u upload) bool { return u.name != productCardName && u.name != changelogName }) {
+		return nil, fmt.Errorf("no file to publish in %s: the version needs at least one file besides %s and %s",
+			root, productCardName, changelogName)
+	}
 	if !p.pFlags.dryRun && sendsTokenInClear(p.cfg.Server.BaseUrl) {
 		p.log.WarnContext(ctx, "the upload token is sent in clear: server.url is not https", "url", p.cfg.Server.BaseUrl)
 	}
@@ -767,13 +886,12 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 	// Another job may publish the version while this one sends it: with --if-exists skip, the
 	// "already published" (409) of the server is a skip too.
 	size := len(uploads)
-	for i, u := range uploads {
-		if err = p.put(ctx, i+1, size, u.name, u.path); err != nil {
-			if p.pFlags.ifExists == skip && errors.Is(err, errAlreadyPublished) {
-				return p.skipped(ctx, i, err), nil
-			}
-			return nil, err
+	sent, err := p.sendAll(ctx, uploads)
+	if err != nil {
+		if p.pFlags.ifExists == skip && errors.Is(err, errAlreadyPublished) {
+			return p.skipped(ctx, sent, err), nil
 		}
+		return nil, err
 	}
 
 	if err = p.publish(ctx); err != nil {
@@ -783,19 +901,10 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 		return nil, err
 	}
 
-	status := "PUBLISHED"
 	if p.pFlags.dryRun {
-		status = "DRY-RUN"
+		return p.summary("DRY-RUN", size), nil
 	}
-	sum := summary{
-		Total:     size,
-		TotalSize: p.totalSize,
-		Status:    status,
-		Version:   p.pFlags.version,
-		Product:   p.pName,
-	}
-
-	return &sum, nil
+	return p.summary("PUBLISHED", size), nil
 }
 
 // upload is a file to send: path on this machine, name on the server.
@@ -885,7 +994,7 @@ func (p *publishCmd) readFilesFromRootDir(rootDir string) ([]string, error) {
 			continue
 		}
 
-		path, err := p.normalizePath(rootDir, filepath.Join(rootDir, entry.Name()))
+		path, err := p.normalizePath(rootDir, entry.Name())
 		if err != nil {
 			p.log.Warn("file skipped", "file", entry.Name(), "error", err)
 			continue

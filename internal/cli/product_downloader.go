@@ -34,6 +34,7 @@ type downloaderCmd struct {
 	productName string
 	version     string
 	tempPaths   []string
+	nameWidth   int // the width of the name column of the progress lines
 }
 
 const (
@@ -86,6 +87,19 @@ type downloadSummary struct {
 	DryRun            bool             `json:"dry_run"`
 	SignatureVerified bool             `json:"signature_verified"`
 	Files             []downloadedFile `json:"files"`
+	DurationMs        *int64           `json:"duration_ms,omitempty"` // from the signature check, or the first download, to the end; none in dry run
+}
+
+// text returns the summary line of the text output, with the time unless in dry run.
+func (s *downloadSummary) text() string {
+	details := humanBytes(s.TotalSize)
+	status := ""
+	if s.DryRun {
+		status = " (dry run)"
+	} else if s.DurationMs != nil {
+		details += ", " + humanDuration(time.Duration(*s.DurationMs)*time.Millisecond)
+	}
+	return fmt.Sprintf("%s %s: %d files (%s) in %s%s", s.Product, s.Version, len(s.Files), details, s.Dir, status)
 }
 
 // validateFlags checks the values of the flags and the flags used together. macos is taken as
@@ -213,12 +227,7 @@ by --certificate-identity (or --certificate-identity-regexp) with --certificate-
 				return err
 			}
 			return printer.Result(result, func(w io.Writer) error {
-				status := ""
-				if result.DryRun {
-					status = " (dry run)"
-				}
-				_, err := fmt.Fprintf(w, "%s %s: %d files (%s) in %s%s\n", result.Product, result.Version,
-					len(result.Files), humanBytes(result.TotalSize), result.Dir, status)
+				_, err := fmt.Fprintln(w, result.text())
 				return err
 			})
 		},
@@ -279,6 +288,7 @@ func (d *downloaderCmd) runDownloader(cmd *cobra.Command) (*downloadSummary, err
 	if d.flags.noVerify {
 		d.log.WarnContext(ctx, "--no-verify: the sha256 of the downloaded files is not checked")
 	}
+	started := time.Now()
 	if d.flags.verifySignature {
 		if selected, err = d.verifySignature(ctx, release, selected); err != nil {
 			return nil, err
@@ -287,6 +297,11 @@ func (d *downloaderCmd) runDownloader(cmd *cobra.Command) (*downloadSummary, err
 
 	summary := &downloadSummary{Product: d.productName, Version: d.version, Dir: destDir, DryRun: d.flags.dryRun,
 		SignatureVerified: d.flags.verifySignature && !d.flags.dryRun}
+	names := make([]string, len(selected))
+	for index, artifact := range selected {
+		names[index] = artifact.Name
+	}
+	d.nameWidth = nameWidth(names)
 	for index, artifact := range selected {
 		file, err := d.download(ctx, index+1, len(selected), artifact, destDir)
 		if err != nil {
@@ -301,6 +316,10 @@ func (d *downloaderCmd) runDownloader(cmd *cobra.Command) (*downloadSummary, err
 				return nil, err
 			}
 		}
+	}
+	if !d.flags.dryRun {
+		durationMs := time.Since(started).Milliseconds()
+		summary.DurationMs = &durationMs
 	}
 	return summary, nil
 }
@@ -473,7 +492,7 @@ func (d *downloaderCmd) download(ctx context.Context, number, total int, artifac
 	if err := safeFileName(artifact.Name); err != nil {
 		return downloadedFile{}, err
 	}
-	label := fmt.Sprintf("[%d/%d] %s", number, total, artifact.Name)
+	label := transferLabel(number, total, artifact.Name, d.nameWidth)
 	target := filepath.Join(destDir, artifact.Name)
 	file := downloadedFile{Name: artifact.Name, Kind: artifact.Kind, Size: artifact.Size, Sha256: artifact.Sha256, Path: target}
 
@@ -483,12 +502,12 @@ func (d *downloaderCmd) download(ctx context.Context, number, total int, artifac
 	}
 	if upToDate {
 		file.Status, file.Verified = statusUpToDate, true
-		_, _ = fmt.Fprintf(d.printer.Err, "%s  %s  already up to date\n", label, humanBytes(artifact.Size))
+		_, _ = fmt.Fprintf(d.printer.Err, "%s  %10s  already up to date\n", label, humanBytes(artifact.Size))
 		return file, nil
 	}
 	if d.flags.dryRun {
 		file.Status = statusDryRun
-		_, _ = fmt.Fprintf(d.printer.Err, "%s  %s  sha256 %s (not downloaded: dry run)\n", label,
+		_, _ = fmt.Fprintf(d.printer.Err, "%s  %10s  sha256 %s (not downloaded: dry run)\n", label,
 			humanBytes(artifact.Size), orDefault(artifact.Sha256, "unknown"))
 		return file, nil
 	}

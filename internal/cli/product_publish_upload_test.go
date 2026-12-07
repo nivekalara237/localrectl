@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,7 +102,7 @@ func TestPutUploads(t *testing.T) {
 		t.Errorf("request = %+v\nwant      %+v", got, want)
 	}
 	// stderr is not a terminal: one final line, without \r nor color.
-	if line := errb.String(); line != "[2/5] a.tar.gz  11 B  ✓\n" {
+	if line := errb.String(); !regexp.MustCompile("^" + finalLine("[2/5] a.tar.gz", "11 B", "✓\n").String() + "$").MatchString(line) {
 		t.Errorf("stderr = %q", line)
 	}
 }
@@ -117,11 +118,11 @@ func TestPutDryRun(t *testing.T) {
 	if len(srv.requests) != 0 {
 		t.Errorf("dry run sent %d requests", len(srv.requests))
 	}
-	if line := errb.String(); !strings.HasPrefix(line, "[1/1] a.tar.gz  1 B  sha256 ") || !strings.HasSuffix(line, " (not sent: dry run)\n") {
+	if line := errb.String(); !regexp.MustCompile(`^\[1/1\] a\.tar\.gz +1 B  sha256 `).MatchString(line) || !strings.HasSuffix(line, " (not sent: dry run)\n") {
 		t.Errorf("stderr = %q", line)
 	}
-	if p.totalSize != 1 {
-		t.Errorf("totalSize = %d, want the size that would be sent: 1", p.totalSize)
+	if p.totalSize.Load() != 1 {
+		t.Errorf("totalSize = %d, want the size that would be sent: 1", p.totalSize.Load())
 	}
 }
 
@@ -331,8 +332,8 @@ func TestUploadCountsOnlySentFiles(t *testing.T) {
 	for _, content := range []string{"12345", "1234567890", "refused"} {
 		_ = p.httpUpload(context.Background(), "a", "a.tar.gz", writeAsset(t, content), "sum")
 	}
-	if p.totalSize != 15 {
-		t.Errorf("totalSize = %d, want 15: a refused file is not counted", p.totalSize)
+	if p.totalSize.Load() != 15 {
+		t.Errorf("totalSize = %d, want 15: a refused file is not counted", p.totalSize.Load())
 	}
 }
 

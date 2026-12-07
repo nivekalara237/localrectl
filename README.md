@@ -317,6 +317,7 @@ Options:
 - `--compress-subdirs`: send each subfolder as one archive; `--compress-type tar.gz|zip` (`tar.gz` by default)
 - `--latest`: also make this version the latest one
 - `--if-exists fail|skip`: if the version is already published, fail (the default), or succeed without sending anything
+- `--parallel N`: send up to N files at the same time, from 1 (the default) to 16; the first failure stops the others, and nothing is published
 - `--no-validate`: skip the checks of the product card and of `artifacts.json`
 - `--dry-run`: show what would be sent, and send nothing (no token needed)
 
