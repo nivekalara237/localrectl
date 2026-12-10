@@ -164,6 +164,8 @@ Each setting can come from four places. When a setting is given in several place
 | `--timeout`        | `LOCAL_REGISTRY_TIMEOUT`      | `timeout`             | `300`                   | Time limit of a request, in seconds                           |
 | `--retries`        | `LOCAL_REGISTRY_RETRIES`      | `retries`             | `3`                     | Retries after a network or server error                       |
 | `--exit-code`      | `LOCAL_REGISTRY_EXIT_CODE`    | `exit-code`           | `1`                     | Exit code of a failed command (see [Exit codes](#exit-codes)) |
+|                    | `LOCAL_REGISTRY_TRANSFER_UPLOAD_SESSION_THRESHOLD_MB` | `transfer.upload-session-threshold-mb` | `1024` | Size in MiB from which `publish` sends a file by upload session; `0` disables the sessions |
+|                    | `LOCAL_REGISTRY_TRANSFER_DOWNLOAD_RANGES_THRESHOLD_MB` | `transfer.download-ranges-threshold-mb` | `1024` | Size in MiB from which `download` fetches a file by ranges; `0` disables the ranges |
 
 ### The config file
 
@@ -177,6 +179,9 @@ server:
 output: text
 timeout: 300
 retries: 3
+transfer:
+  upload-session-threshold-mb: 1024
+  download-ranges-threshold-mb: 1024
 ```
 
 Always write the token between quotes: without them, a token made only of digits is read as a number and refused.
@@ -285,6 +290,8 @@ The files come from one of two places:
 
 The product card, `--product-file`, is checked against the rules of the server, then sent as `registry.yaml`.
 
+A file of 1 GiB or more (`transfer.upload-session-threshold-mb` in the config file), and larger than one part, is sent by an upload session when the server accepts them: in parts, over several connections, each part checked by its sha256, and the file read only once. After a failure or a Ctrl-C, run the same command again: only the parts the server misses are sent. An older server gets the file with a single `PUT`. With `-v`, publish tells why each file is sent by session or not, the part size, the number of parts and connections, the time and speed of each part, and the time the server takes to complete the session.
+
 ```sh
 # The files of a folder
 localrectl publish billing-agent --root ./out --version 1.2.0 --product-file registry.yaml
@@ -302,6 +309,8 @@ localrectl publish billing-agent --root ./out --version 1.2.0 --product-file reg
 
 ![localrectl publish](assets/publish.png)
 
+File names hold only `A-Z a-z 0-9 . _ -`: before sending anything, publish lists the other names and exits with code 2.
+
 Options:
 
 - `--version V`: the version, `X.Y.Z` or `X.Y.Z-pre`; for a goreleaser build, by default the tag (else the version) of `metadata.json`
@@ -318,6 +327,7 @@ Options:
 - `--latest`: also make this version the latest one
 - `--if-exists fail|skip`: if the version is already published, fail (the default), or succeed without sending anything
 - `--parallel N`: send up to N files at the same time, from 1 (the default) to 16; the first failure stops the others, and nothing is published
+- `--connections N`: parts of a large file sent at the same time, from 1 to 16 (4 by default)
 - `--no-validate`: skip the checks of the product card and of `artifacts.json`
 - `--dry-run`: show what would be sent, and send nothing (no token needed)
 
@@ -337,6 +347,8 @@ The files are chosen from the `release.json`:
 - none of them: the archive of this machine (its os and arch), a zip on Windows and a tar.gz elsewhere
 
 Each file is written to a temporary file, checked, then renamed: a corrupted file never reaches the destination folder. A file already there with the same sha256 is not downloaded again; a different one fails, unless `--force` replaces it.
+
+A file of 1 GiB or more (`transfer.download-ranges-threshold-mb` in the config file) is downloaded by ranges of 64 MiB, over several connections. After a failure or a Ctrl-C, the `.<name>.part` file and its state stay in the destination folder: run the same command again, and only the missing ranges are downloaded.
 
 ```sh
 # The archive of this machine, for the latest version, in the current folder
@@ -367,6 +379,8 @@ Options:
 - `--force`: replace a file, or an extracted entry, that differs from the downloaded one
 - `--extract`: extract the downloaded archives (tar.gz or zip) into `--dir`; the archives are kept. Only folders and regular files are extracted: a link, or an entry that would land outside `--dir`, fails
 - `--no-verify`: skip the sha256 check (not recommended)
+- `--connections N`: connections of a large file, from 1 to 16 (4 by default)
+- `--no-resume`: download a large file again from its start, instead of resuming a former download
 - `--dry-run`: show what would be downloaded, and download nothing
 
 #### Check the signature
@@ -405,6 +419,7 @@ When a command ends, it returns a number to the shell. A CI pipeline uses it to 
 | 0    | Success                                                                 |
 | 1    | Failure, or the number given to `--exit-code`                           |
 | 2    | Bad use of the command: unknown option, missing argument, wrong setting |
+| 130  | `publish` or `download` stopped by Ctrl+C or SIGTERM                    |
 
 ```sh
 localrectl validate registry.yaml --exit-code 3

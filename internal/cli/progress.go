@@ -106,6 +106,14 @@ func humanDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
 }
 
+// transferSpeed returns size bytes over elapsed, as "4.2 MiB/s"; nothing without elapsed time.
+func transferSpeed(size int64, elapsed time.Duration) string {
+	if elapsed <= 0 {
+		return ""
+	}
+	return humanBytes(int64(float64(size)/elapsed.Seconds())) + "/s"
+}
+
 // isTerminal tells whether w is a character device, a terminal: no new dependency for that.
 func isTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
@@ -145,7 +153,8 @@ func (b *progressBar) Skip() {
 	b.finish(ansiYellow, "–", b.size())
 }
 
-// Fail draws the final line in red, with ✗ and the bytes sent before the failure.
+// Fail draws the final line in red, with ✗: the size of the file, and the speed of the bytes
+// sent before the failure.
 func (b *progressBar) Fail() {
 	b.finish(ansiRed, "✗", b.done)
 }
@@ -158,19 +167,15 @@ func (b *progressBar) size() int64 {
 	return b.done
 }
 
-// finish draws the final line: the size, the time since the bar was created, retries
-// included, and the speed over that time.
-func (b *progressBar) finish(color, mark string, size int64) {
+// finish draws the final line: the size of the file, the time since the bar was created,
+// retries included, and the speed of the sent bytes over that time.
+func (b *progressBar) finish(color, mark string, sent int64) {
 	if b.finished {
 		return
 	}
 	b.finished = true
 	elapsed := b.now().Sub(b.created)
-	speed := ""
-	if elapsed > 0 {
-		speed = humanBytes(int64(float64(size)/elapsed.Seconds())) + "/s"
-	}
-	line := fmt.Sprintf("%s  %10s  %7s  %12s  %s", b.label, humanBytes(size), humanDuration(elapsed), speed, b.paint(color, mark))
+	line := fmt.Sprintf("%s  %10s  %7s  %12s  %s", b.label, humanBytes(b.size()), humanDuration(elapsed), transferSpeed(sent, elapsed), b.paint(color, mark))
 	if b.live {
 		line = "\r" + line + clearLine
 	}
@@ -220,21 +225,50 @@ func bar(done, total int64) string {
 	return strings.Repeat("=", filled-1) + ">" + strings.Repeat(" ", progressWidth-filled)
 }
 
-// humanBytes returns n in B, KiB, MiB or GiB.
+// humanBytes returns n in B, KiB, MiB, GiB or TiB.
 func humanBytes(n int64) string {
 	const unit = 1024
 	if n < unit {
 		return fmt.Sprintf("%d B", n)
 	}
 	value := float64(n) / unit
-	for _, suffix := range []string{"KiB", "MiB", "GiB"} {
-		if value < unit || suffix == "GiB" {
+	for _, suffix := range []string{"KiB", "MiB", "GiB", "TiB"} {
+		if value < unit || suffix == "TiB" {
 			return fmt.Sprintf("%.1f %s", value, suffix)
 		}
 		value /= unit
 	}
 	return ""
 }
+
+// sharedProgress is the progress of one file that several goroutines transfer: it adds the
+// bytes of each one.
+type sharedProgress struct {
+	mu       sync.Mutex
+	progress transferProgress
+	done     int64
+	total    int64
+}
+
+// add records n more bytes transferred; n is negative for bytes to send again.
+func (s *sharedProgress) add(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done += n
+	s.progress.Update(s.done, s.total)
+}
+
+// reset starts the progress again from 0.
+func (s *sharedProgress) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done = 0
+	s.progress.Update(0, s.total)
+}
+
+func (s *sharedProgress) Done() { s.progress.Done() }
+func (s *sharedProgress) Skip() { s.progress.Skip() }
+func (s *sharedProgress) Fail() { s.progress.Fail() }
 
 // uploadBoard draws the transfers of files sent at the same time: the final line of each file
 // as it ends and, under them on a terminal, one live line for all the files:

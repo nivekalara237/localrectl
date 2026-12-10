@@ -183,6 +183,19 @@ func WithTLSCAPemData(data string) Option {
 	}
 }
 
+// WithMaxIdleConnectionsPerHost keeps up to n idle connections to one host, so a transfer over
+// several connections reuses them instead of opening new ones.
+func WithMaxIdleConnectionsPerHost(n int) Option {
+	return func(c *Client) {
+		tr, ok := c.httpClient.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			tr = http.DefaultTransport.(*http.Transport).Clone()
+		}
+		tr.MaxIdleConnsPerHost = n
+		c.httpClient.Transport = tr
+	}
+}
+
 func NewRequestOption(key string, value any) OptionParamItem {
 	return OptionParamItem{Key: key, Value: value}
 }

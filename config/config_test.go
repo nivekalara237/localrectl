@@ -111,6 +111,9 @@ output: json
 no-color: true
 verbose: true
 exit-code: 4
+transfer:
+  upload-session-threshold-mb: 2048
+  download-ranges-threshold-mb: 512
 `
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -123,6 +126,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 		Retries:  3,
 		Output:   "text",
 		ExitCode: 1,
+		Transfer: TransferConf{UploadSessionThresholdMB: 1024, DownloadRangesThresholdMB: 1024},
 	}
 	if c.AppUntypedConfig != want {
 		t.Errorf("config = %+v, want %+v", c.AppUntypedConfig, want)
@@ -171,6 +175,7 @@ func TestLoadConfigFile(t *testing.T) {
 		NoColor:  true,
 		Output:   "json",
 		ExitCode: 4,
+		Transfer: TransferConf{UploadSessionThresholdMB: 2048, DownloadRangesThresholdMB: 512},
 	}
 	if c.AppUntypedConfig != want {
 		t.Errorf("config = %+v, want %+v", c.AppUntypedConfig, want)
@@ -772,4 +777,31 @@ func TestConfig_HttpClient(t *testing.T) {
 			t.Errorf("Get with ca-file = %v, want success", err)
 		}
 	})
+}
+
+func TestLoadConfigTransferThresholds(t *testing.T) {
+	dir := isolate(t)
+	t.Setenv("LOCAL_REGISTRY_TRANSFER_DOWNLOAD_RANGES_THRESHOLD_MB", "64")
+	c, _ := mustLoad(t)
+	if c.Transfer.DownloadRangesThresholdMB != 64 || c.Source("transfer.download-ranges-threshold-mb") != "env LOCAL_REGISTRY_TRANSFER_DOWNLOAD_RANGES_THRESHOLD_MB" {
+		t.Errorf("from the environment: %+v, source %s", c.Transfer, c.Source("transfer.download-ranges-threshold-mb"))
+	}
+
+	disabled := writeFile(t, filepath.Join(dir, "disabled.yaml"), "transfer:\n  upload-session-threshold-mb: 0\n", 0o600)
+	if c, _, err := load(t, "--config", disabled); err != nil || c.Transfer.UploadSessionThresholdMB != 0 {
+		t.Errorf("0, the sessions disabled: err = %v, %+v", err, c.Transfer)
+	}
+
+	for value, want := range map[string]string{
+		"-5":             "transfer.upload-session-threshold-mb must be between 0 (disabled) and 1073741824 MiB, not -5",
+		"1073741825":     "transfer.upload-session-threshold-mb must be between 0 (disabled) and 1073741824 MiB, not 1073741825",
+		"1 GB":           `transfer.upload-session-threshold-mb: "1 GB" is not a whole number`,
+		"99999999999999": "must be between 0 (disabled) and 1073741824 MiB",
+	} {
+		file := writeFile(t, filepath.Join(dir, "t.yaml"), fmt.Sprintf("transfer:\n  upload-session-threshold-mb: %q\n", value), 0o600)
+		_, _, err := load(t, "--config", file)
+		if err == nil || !IsUsageError(err) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", value, err, want)
+		}
+	}
 }

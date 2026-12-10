@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -19,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/nivekalara237/localrectl/config"
@@ -42,6 +40,10 @@ type publishCmd struct {
 	tmpDir    string       // the directory of the archives of --compress-subdirs, created at the first one
 	tmpPaths  []string     // temporary files and directories, removed by tmpCleanup
 	board     *uploadBoard // the progress of the files sent at the same time, with --parallel
+
+	capabilitiesOnce sync.Once
+	serverCaps       serverCapabilities
+	connectionSlots  chan struct{} // the connections of the upload sessions, at most maxSessionConnections
 }
 
 type summary struct {
@@ -85,6 +87,8 @@ type publishFlags struct {
 	excludeMatch string
 	// parallel is the number of files sent at the same time.
 	parallel int
+	// connections is the number of parts of one file sent at the same time, by upload session.
+	connections int
 	// noValidate skips the checks made before anything is sent.
 	noValidate bool
 	// ifExists tells what to do when the version is already published: fail (the default), or
@@ -122,6 +126,9 @@ const (
 	changelogName   = "CHANGELOG.md"
 )
 
+// uploadNamePattern is the file name the server accepts.
+var uploadNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
 var reservedFilenames = []string{
 	"index.json",
 	"release.json",
@@ -153,6 +160,8 @@ func newPublishCmd(pName string, printer *logging.Printer, cfg *config.Config, p
 		cfg:     cfg,
 		pFlags:  &pf,
 		pName:   pName,
+
+		connectionSlots: make(chan struct{}, maxSessionConnections),
 	}
 }
 
@@ -177,6 +186,13 @@ The product card, --product-file, is checked against the rules of the server, th
 registry.yaml. Every file is sent with its sha256, and the server checks it. --parallel sends
 several files at the same time; the first failure stops the others, and nothing is published.
 
+A file of transfer.upload-session-threshold-mb or more (a setting of the config file, 1 GiB by
+default), and larger than one part, is sent by an upload session, when the server accepts them
+(GET <server-url>/capabilities): in parts, over --connections connections, each part with its
+sha256. The file is read once. After a failure or an interruption, the session is kept in
+~/.lr/uploads: the same command sends only the parts the server misses. An older server gets
+the file with a single PUT. A threshold of 0 disables the upload sessions.
+
 Publishing needs the upload token: set LOCAL_REGISTRY_UPLOAD_TOKEN, or server.upload-token in
 the config file. --dry-run shows what would be sent, sends nothing and needs no token.
 
@@ -195,7 +211,7 @@ A published version never changes: publishing it again fails with "already publi
   localrectl publish billing-agent --root ./out --version 1.2.0 --product-file registry.yaml --dry-run`,
 		Aliases: []string{"product-publish"},
 		Args:    productNameArg,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			p := logging.From(cmd.Context())
 			cfg := config.From(cmd.Context())
 			if cfg == nil {
@@ -203,20 +219,13 @@ A published version never changes: publishing it again fails with "already publi
 			}
 			pname := args[0]
 
-			// Ctrl+C or SIGTERM cancels the requests, so the command returns and its deferred
-			// cleanup runs. Once caught, the signals get their default action back: a second
-			// Ctrl+C stops the command at once.
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			go func() {
-				<-ctx.Done()
-				stop()
-			}()
-			cmd.SetContext(ctx)
+			finish := interruptible(cmd)
+			defer finish(&err)
+			ctx := cmd.Context()
 
 			validationCmd := newValidateCmd(cfg, p.Logger())
 
-			err := flags.validateFlags(p.Logger(), ctx, validationCmd)
+			err = flags.validateFlags(p.Logger(), ctx, validationCmd)
 			if err != nil {
 				return err
 			}
@@ -250,6 +259,7 @@ func setFlagSet(cmd *cobra.Command, pflags *publishFlags) {
 	flagSet.StringVar(&pflags.changelog, "changelog-file", "", "Changelog to send with the version")
 	flagSet.StringVar((*string)(&pflags.ifExists), "if-exists", "", "When the version is already published: fail, or skip to succeed without sending anything")
 	flagSet.IntVar(&pflags.parallel, "parallel", 1, fmt.Sprintf("Number of files sent at the same time, from 1 to %d", maxParallel))
+	flagSet.IntVar(&pflags.connections, "connections", 4, fmt.Sprintf("Parts of a large file sent at the same time, by upload session, from 1 to %d", config.MaxConnections))
 	flagSet.BoolVar(&pflags.latest, "latest", false, "Also make this version the latest one of the product")
 	flagSet.BoolVar(&pflags.isNotSemverStandard, "no-semver-standard", false, "Accept a version that is not X.Y.Z or X.Y.Z-pre, such as v1.2.0")
 	flagSet.BoolVar(&pflags.dryRun, "dry-run", false, "Show what would be sent, without sending anything (no token needed)")
@@ -338,6 +348,9 @@ func (f *publishFlags) validateFlags(logger *slog.Logger, ctx context.Context, v
 
 	if f.parallel < 1 || f.parallel > maxParallel {
 		return config.Usage(fmt.Errorf("--parallel must be between 1 and %d, not %d", maxParallel, f.parallel))
+	}
+	if f.connections < 1 || f.connections > config.MaxConnections {
+		return config.Usage(fmt.Errorf("--connections must be between 1 and %d, not %d", config.MaxConnections, f.connections))
 	}
 
 	if err := f.validateExcludes(); err != nil {
@@ -488,6 +501,25 @@ func dirExists(path string) (bool, error) {
 
 // put uploads the file at path under name, the file name on the server.
 func (p *publishCmd) put(ctx context.Context, no, total int, name, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	session, err := p.usesSession(ctx, name, info.Size())
+	if err != nil {
+		return err
+	}
+	if session {
+		label := transferLabel(no, total, name, p.nameWidth)
+		if p.pFlags.dryRun {
+			p.totalSize.Add(info.Size())
+			_, _ = fmt.Fprintf(p.printer.Err, "%s  %10s  upload session of %d parts (not sent: dry run)\n", label,
+				humanBytes(info.Size()), p.sessionPartsCount(ctx, info.Size()))
+			return nil
+		}
+		return p.uploadSession(ctx, label, name, path, info)
+	}
+
 	checksum, err := util.Sha256File(path)
 	if err != nil {
 		return err
@@ -850,20 +882,6 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 		return nil, err
 	}
 
-	// Check before anything is sent, so a published version costs no upload. Even in dry run:
-	// the check only reads.
-	published, err := p.isPublished(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if published {
-		if p.pFlags.ifExists == skip {
-			return p.skipped(ctx, 0, errAlreadyPublished), nil
-		}
-		return nil, fmt.Errorf("%s %s: %w: pass --if-exists skip to succeed without sending anything",
-			p.pName, p.pFlags.version, errAlreadyPublished)
-	}
-
 	// The product card may live outside the root (the current directory by default): its path
 	// is the one given, and the server always names it registry.yaml.
 	productFile, err := config.ExpandPath(p.pFlags.productFile)
@@ -879,6 +897,24 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 		return nil, fmt.Errorf("no file to publish in %s: the version needs at least one file besides %s and %s",
 			root, productCardName, changelogName)
 	}
+	if err := checkUploadNames(uploads); err != nil {
+		return nil, err
+	}
+
+	// Check before anything is sent, so a published version costs no upload. Even in dry run:
+	// the check only reads.
+	published, err := p.isPublished(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if published {
+		if p.pFlags.ifExists == skip {
+			return p.skipped(ctx, 0, errAlreadyPublished), nil
+		}
+		return nil, fmt.Errorf("%s %s: %w: pass --if-exists skip to succeed without sending anything",
+			p.pName, p.pFlags.version, errAlreadyPublished)
+	}
+
 	if !p.pFlags.dryRun && sendsTokenInClear(p.cfg.Server.BaseUrl) {
 		p.log.WarnContext(ctx, "the upload token is sent in clear: server.url is not https", "url", p.cfg.Server.BaseUrl)
 	}
@@ -905,6 +941,22 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 		return p.summary("DRY-RUN", size), nil
 	}
 	return p.summary("PUBLISHED", size), nil
+}
+
+// checkUploadNames refuses, all at once, the names the server would refuse: [A-Za-z0-9._-]
+// only. Checked before anything is sent, so a bad name costs no upload.
+func checkUploadNames(uploads []upload) error {
+	var invalid []string
+	for _, u := range uploads {
+		if !uploadNamePattern.MatchString(u.name) {
+			invalid = append(invalid, strconv.Quote(u.name))
+		}
+	}
+	if len(invalid) == 0 {
+		return nil
+	}
+	return config.Usage(fmt.Errorf("invalid file name: %s: use [A-Za-z0-9._-] only (rename the file, or leave it out with --exclude)",
+		strings.Join(invalid, ", ")))
 }
 
 // upload is a file to send: path on this machine, name on the server.

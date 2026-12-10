@@ -47,7 +47,8 @@ func TestHumanBytes(t *testing.T) {
 		1024:       "1.0 KiB",
 		11_848_909: "11.3 MiB",
 		3 << 30:    "3.0 GiB",
-		5 << 40:    "5120.0 GiB",
+		1 << 40:    "1.0 TiB",
+		5 << 50:    "5120.0 TiB",
 	} {
 		if got := humanBytes(n); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
@@ -140,6 +141,14 @@ func TestProgressNotLive(t *testing.T) {
 	b.Fail()
 	if got := out.String(); !finalLine("[1/1] b.zip", "512 B", "✗\n").MatchString(got) {
 		t.Errorf("failed line = %q", got)
+	}
+
+	out.Reset()
+	b = newProgressBar(&out, "[1/1] c.zip", false)
+	b.Update(512, 4096)
+	b.Fail()
+	if got := out.String(); !finalLine("[1/1] c.zip", "4.0 KiB", "✗\n").MatchString(got) {
+		t.Errorf("failed line = %q: the size of the file, not the bytes sent", got)
 	}
 }
 
