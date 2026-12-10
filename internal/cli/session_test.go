@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nivekalara237/localrectl/internal/httpclient"
 	"github.com/nivekalara237/localrectl/internal/util"
 )
 
@@ -24,7 +27,8 @@ import (
 // it: GET /capabilities, the sessions, PUT …/files for the small files and POST …/publish.
 // noCapabilities answers 404 to GET /capabilities, as an older server; partFailures answers
 // the next requests of a part with these statuses; lose forgets every session at the first
-// part request.
+// part request; statuses answers every request of a kind (see requestKind) with its status;
+// badSession opens sessions of no part.
 type sessionServer struct {
 	*httptest.Server
 	mu           sync.Mutex
@@ -35,6 +39,8 @@ type sessionServer struct {
 	requests     []string
 	partFailures map[int][]int
 	lose         bool
+	statuses     map[string]int
+	badSession   bool
 	inFlight     int
 	maxInFlight  int
 }
@@ -65,6 +71,11 @@ func (s *sessionServer) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || path == r.URL.Path {
 		s.requests = append(s.requests, r.Method+" "+path)
 	}
+	if status := s.statuses[requestKind(r.Method, path)]; status != 0 {
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"error":"refused with %d"}`, status)
+		return
+	}
 
 	switch {
 	case r.URL.Path == productSchemaPath:
@@ -92,10 +103,34 @@ func (s *sessionServer) serve(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("session%d", len(s.sessions)+1)
 		s.sessions[id] = &fakeSession{name: request.Name, size: request.Size, data: make([]byte, request.Size), parts: map[int]bool{}}
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(s.describe(id))
+		described := s.describe(id)
+		if s.badSession {
+			described["parts_count"] = 0
+		}
+		_ = json.NewEncoder(w).Encode(described)
 	default:
 		s.serveSession(w, r, path, body)
 	}
+}
+
+// requestKind names a request of path, under the version, for statuses: "POST uploads",
+// "GET session", "DELETE session", "POST complete"; else the method and the path.
+func requestKind(method, path string) string {
+	fields := strings.Split(path, "/")
+	switch {
+	case len(fields) == 2 && fields[0] == "uploads":
+		return method + " session"
+	case len(fields) == 3 && fields[0] == "uploads" && fields[2] == "complete":
+		return method + " complete"
+	}
+	return method + " " + path
+}
+
+// setStatuses replaces statuses between two commands.
+func (s *sessionServer) setStatuses(statuses map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statuses = statuses
 }
 
 // describe returns the session id as the server answers it.
@@ -549,5 +584,138 @@ func TestPublishSessionDisabled(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, `reason="disabled: transfer.upload-session-threshold-mb is 0"`) {
 		t.Errorf("stderr misses the reason:\n%s", r.stderr)
+	}
+}
+
+func TestPublishSessionServerRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statuses   map[string]int
+		badSession bool
+		want       string
+		kept       bool // the state of the session stays, to resume it
+	}{
+		{"open refused", map[string]int{"POST uploads": http.StatusUnprocessableEntity}, false, "refused with 422", false},
+		{"invalid session", nil, true, "the server opened an invalid upload session: 0 parts of 1024 bytes", false},
+		{"complete failed", map[string]int{"POST complete": http.StatusInternalServerError}, false, "HTTP 500", true},
+		{"complete refused, abort failed", map[string]int{"POST complete": http.StatusBadRequest, "DELETE session": http.StatusInternalServerError}, false, "refused with 400", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolate(t)
+			smallSessions(t)
+			s := newSessionServer(t)
+			s.statuses, s.badSession = tc.statuses, tc.badSession
+			root, productCard, _ := sessionDir(t, 2*1024)
+
+			r := publishSession(t, s, root, productCard, "--retries", "0", "-v")
+			if r.err == nil || !strings.Contains(r.err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", r.err, tc.want)
+			}
+			if kept := len(uploadStates(t, home)) == 1; kept != tc.kept {
+				t.Errorf("state kept = %t, want %t", kept, tc.kept)
+			}
+			if slices.Contains(s.sent("POST"), "POST publish") {
+				t.Error("published after a failure")
+			}
+		})
+	}
+}
+
+func TestPublishSessionCompleteFailedThenResumeRefused(t *testing.T) {
+	home := isolate(t)
+	smallSessions(t)
+	s := newSessionServer(t)
+	s.statuses = map[string]int{"POST complete": http.StatusInternalServerError}
+	root, productCard, _ := sessionDir(t, 2*1024)
+
+	r := publishSession(t, s, root, productCard, "--retries", "0", "-v")
+	if r.err == nil || !strings.Contains(r.stderr, "upload session not completed") {
+		t.Fatalf("err = %v\nstderr: %s", r.err, r.stderr)
+	}
+	if len(uploadStates(t, home)) != 1 {
+		t.Fatal("the state of a session that failed to complete must stay")
+	}
+
+	s.setStatuses(map[string]int{"GET session": http.StatusInternalServerError})
+	r = publishSession(t, s, root, productCard, "--retries", "0")
+	if r.err == nil || !strings.Contains(r.err.Error(), "HTTP 500") {
+		t.Fatalf("err = %v: a session the server cannot describe is not reopened", r.err)
+	}
+	if s.opened() != 1 {
+		t.Errorf("%d sessions opened, want 1", s.opened())
+	}
+}
+
+func TestCapabilitiesUnreachable(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	p, _ := newUploadCmd(t, closed.URL, token, 0)
+	if p.capabilities(context.Background()).Uploads.Sessions {
+		t.Error("sessions used without capabilities")
+	}
+}
+
+func TestUsesSessionPutOnlyFiles(t *testing.T) {
+	p, _ := newUploadCmd(t, "http://127.0.0.1:1", token, 0)
+	p.cfg.Transfer.UploadSessionThresholdMB = 1
+	for _, name := range []string{productCardName, changelogName, "artifacts.json", "metadata.json"} {
+		if session, err := p.usesSession(context.Background(), name, 10<<20); session || err != nil {
+			t.Errorf("%s: session = %t, err = %v, want a PUT", name, session, err)
+		}
+	}
+}
+
+func TestSendPartsFileShorterThanSession(t *testing.T) {
+	p, _ := newUploadCmd(t, "http://127.0.0.1:1", token, 0)
+	session := &uploadSession{UploadID: "s", Name: "a.tar.gz", Size: 2048, PartSize: 1024, PartsCount: 2}
+	progress := &sharedProgress{progress: p.progress("a.tar.gz"), total: session.Size}
+
+	_, _, err := p.sendParts(context.Background(), session, map[int]bool{}, writeAsset(t, "short"), progress)
+	if err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("err = %v, want the file read short", err)
+	}
+	if _, _, err = p.sendParts(context.Background(), session, nil, filepath.Join(t.TempDir(), "none"), progress); err == nil {
+		t.Error("no error for a missing file")
+	}
+}
+
+func TestWithConnectionInterrupted(t *testing.T) {
+	p, _ := newUploadCmd(t, "http://127.0.0.1:1", token, 0)
+	for range cap(p.connectionSlots) {
+		p.connectionSlots <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.withConnection(ctx, func() error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want the interruption while every connection is busy", err)
+	}
+}
+
+func TestRetryableSessionError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("connection reset"), true},
+		{context.Canceled, false},
+		{errSessionLost, false},
+		{errAlreadyPublished, false},
+		{&sessionError{http.StatusServiceUnavailable, errors.New("busy")}, true},
+		{&sessionError{http.StatusTooManyRequests, errors.New("too many")}, true},
+		{&sessionError{http.StatusUnprocessableEntity, errors.New("bad sha256")}, true},
+		{&sessionError{http.StatusConflict, errSessionBusy}, true},
+		{&sessionError{http.StatusBadRequest, errors.New("bad length")}, false},
+	} {
+		if got := retryableSessionError(tc.err); got != tc.want {
+			t.Errorf("retryableSessionError(%v) = %t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestSessionCallWithoutToken(t *testing.T) {
+	p, _ := newUploadCmd(t, "http://127.0.0.1:1", "", 0)
+	err := p.sessionCall(context.Background(), http.MethodGet, "x", &httpclient.RequestOptions{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "LOCAL_REGISTRY_UPLOAD_TOKEN") {
+		t.Errorf("err = %v", err)
 	}
 }

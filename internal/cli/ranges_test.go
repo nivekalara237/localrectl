@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,22 +28,24 @@ import (
 // rangeServer serves the release.json of billing 1.2.0 with one file, big.bin, and the file
 // with Range support. cutAfter closes the connection after that many bytes, for the next
 // cutRequests requests of the range cutRange; noRanges answers the whole file to a range;
-// failing answers 500 to every range.
+// rangeStatus answers that status to every range; shiftedRanges serves every range from the
+// second byte, a Content-Range that does not start where asked.
 type rangeServer struct {
 	*httptest.Server
 	content []byte
 
-	mu          sync.Mutex
-	cutRange    string
-	cutAfter    int
-	cutRequests int
-	noRanges    bool
-	failing     bool
-	served      int64
-	ranges      []string
-	encodings   []string
-	inFlight    int
-	maxInFlight int
+	mu            sync.Mutex
+	cutRange      string
+	cutAfter      int
+	cutRequests   int
+	noRanges      bool
+	rangeStatus   int
+	shiftedRanges bool
+	served        int64
+	ranges        []string
+	encodings     []string
+	inFlight      int
+	maxInFlight   int
 }
 
 func newRangeServer(t *testing.T, size int) *rangeServer {
@@ -74,7 +78,7 @@ func (s *rangeServer) serve(w http.ResponseWriter, r *http.Request) {
 	if cut {
 		s.cutRequests--
 	}
-	noRanges, failing, cutAfter := s.noRanges, s.failing, s.cutAfter
+	noRanges, rangeStatus, shiftedRanges, cutAfter := s.noRanges, s.rangeStatus, s.shiftedRanges, s.cutAfter
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -83,10 +87,13 @@ func (s *rangeServer) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 	time.Sleep(5 * time.Millisecond) // the ranges overlap
 
-	if failing && r.Header.Get("Range") != "" {
-		w.WriteHeader(http.StatusInternalServerError)
+	if rangeStatus != 0 && r.Header.Get("Range") != "" {
+		w.WriteHeader(rangeStatus)
 		_, _ = io.WriteString(w, `{"error":"disk failure"}`)
 		return
+	}
+	if shiftedRanges && r.Header.Get("Range") != "" {
+		r.Header.Set("Range", "bytes=1-1")
 	}
 	if noRanges {
 		r.Header.Del("Range")
@@ -258,19 +265,33 @@ func TestDownloadRangesNoResume(t *testing.T) {
 }
 
 func TestDownloadRangesStaleState(t *testing.T) {
-	isolate(t)
-	smallRanges(t)
-	s := newRangeServer(t, 3*1024)
-	dir := t.TempDir()
-	// The state of another file: its chunk 0 must not be trusted.
-	write(t, filepath.Join(dir, ".big.bin.part"), strings.Repeat("x", 3*1024))
-	write(t, filepath.Join(dir, ".big.bin.part.json"), fmt.Sprintf(`{"sha256":"%s","size":3072,"chunk_size":1024,"done":[0]}`, strings.Repeat("0", 64)))
+	for _, tc := range []struct {
+		name, part, state string
+	}{
+		{"another file", strings.Repeat("x", 3*1024), `{"sha256":"%[2]s","size":3072,"chunk_size":1024,"done":[0]}`},
+		{"part of another size", strings.Repeat("x", 1024), `{"sha256":"%[1]s","size":3072,"chunk_size":1024,"done":[0]}`},
+		{"chunk out of the file", strings.Repeat("x", 3*1024), `{"sha256":"%[1]s","size":3072,"chunk_size":1024,"done":[7]}`},
+		{"unreadable state", strings.Repeat("x", 3*1024), `{"sha256":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			smallRanges(t)
+			s := newRangeServer(t, 3*1024)
+			dir := t.TempDir()
+			// None of these states may be trusted: every chunk is downloaded again.
+			write(t, filepath.Join(dir, ".big.bin.part"), tc.part)
+			write(t, filepath.Join(dir, ".big.bin.part.json"), fmt.Sprintf(tc.state, util.Sha256String(string(s.content)), strings.Repeat("0", 64)))
 
-	r := downloadBig(t, s, dir, "--retries", "0")
-	if r.err != nil {
-		t.Fatalf("%v\nstderr: %s", r.err, r.stderr)
+			r := downloadBig(t, s, dir, "--retries", "0")
+			if r.err != nil {
+				t.Fatalf("%v\nstderr: %s", r.err, r.stderr)
+			}
+			checkBigFile(t, s, dir)
+			if len(s.ranges) != 3 {
+				t.Errorf("ranges = %v, want the 3 chunks", s.ranges)
+			}
+		})
 	}
-	checkBigFile(t, s, dir)
 }
 
 func TestDownloadRangesCorruptedPart(t *testing.T) {
@@ -318,7 +339,7 @@ func TestDownloadRangesServerError(t *testing.T) {
 	isolate(t)
 	smallRanges(t)
 	s := newRangeServer(t, 3*1024)
-	s.failing = true
+	s.rangeStatus = http.StatusInternalServerError
 	dir := t.TempDir()
 
 	r := downloadBig(t, s, dir, "--retries", "1")
@@ -423,5 +444,67 @@ func TestDownloadRangesDisabled(t *testing.T) {
 	checkBigFile(t, s, dir)
 	if len(s.ranges) != 1 || s.ranges[0] != "" {
 		t.Errorf("ranges = %v, want one GET of the whole file", s.ranges)
+	}
+}
+
+func TestDownloadRangesRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		want     string
+		attempts int
+	}{
+		{http.StatusNotFound, "not found on the server", 1},
+		{http.StatusForbidden, "disk failure", 1},
+		{http.StatusTooManyRequests, "HTTP 429", 2},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			isolate(t)
+			smallRanges(t)
+			s := newRangeServer(t, 1024)
+			s.rangeStatus = tc.status
+			dir := t.TempDir()
+
+			r := downloadBig(t, s, dir, "--retries", "1", "--connections", "1")
+			if r.err == nil || !strings.Contains(r.err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", r.err, tc.want)
+			}
+			if len(s.ranges) != tc.attempts {
+				t.Errorf("%d requests, want %d", len(s.ranges), tc.attempts)
+			}
+		})
+	}
+}
+
+func TestDownloadRangesShiftedContentRange(t *testing.T) {
+	isolate(t)
+	smallRanges(t)
+	s := newRangeServer(t, 3*1024)
+	s.shiftedRanges = true
+	dir := t.TempDir()
+
+	r := downloadBig(t, s, dir, "--retries", "0", "-v")
+	if r.err != nil {
+		t.Fatalf("%v\nstderr: %s", r.err, r.stderr)
+	}
+	checkBigFile(t, s, dir)
+	if !strings.Contains(r.stderr, "the server does not serve ranges") || !slices.Contains(s.ranges, "") {
+		t.Errorf("a Content-Range out of place must fall back to one GET: ranges %v\n%s", s.ranges, r.stderr)
+	}
+}
+
+func TestDownloadRangesPartNotWritable(t *testing.T) {
+	isolate(t)
+	smallRanges(t)
+	s := newRangeServer(t, 3*1024)
+	dir := t.TempDir()
+	// A directory, not empty, where the .part file goes: it cannot be removed nor opened.
+	write(t, filepath.Join(dir, ".big.bin.part", "keep"), "x")
+
+	r := downloadBig(t, s, dir, "--retries", "0")
+	if r.err == nil || !strings.Contains(r.err.Error(), ".big.bin.part") {
+		t.Fatalf("err = %v", r.err)
+	}
+	if len(s.ranges) != 0 {
+		t.Errorf("ranges = %v, downloaded without a .part file", s.ranges)
 	}
 }
