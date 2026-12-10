@@ -11,12 +11,10 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nivekalara237/localrectl/config"
@@ -61,6 +59,8 @@ type pdFlags struct {
 	verifySignature bool
 	force           bool
 	dryRun          bool
+	connections     int
+	noResume        bool
 
 	key                       string
 	certificateIdentity       string
@@ -77,6 +77,8 @@ type downloadedFile struct {
 	Status    string   `json:"status"`
 	Verified  bool     `json:"verified"`
 	Extracted []string `json:"extracted,omitempty"`
+	// ResumedBytes are the bytes of a former download kept, not downloaded again.
+	ResumedBytes int64 `json:"resumed_bytes,omitempty"`
 }
 
 type downloadSummary struct {
@@ -120,6 +122,9 @@ func (f *pdFlags) validateFlags() error {
 	if len(f.files) > 0 && f.hasFilter() {
 		return config.Usage(errors.New("--file cannot be used with --os, --arch or --kind"))
 	}
+	if f.connections < 1 || f.connections > config.MaxConnections {
+		return config.Usage(fmt.Errorf("--connections must be between 1 and %d, not %d", config.MaxConnections, f.connections))
+	}
 	return f.validateSignatureFlags()
 }
 
@@ -160,6 +165,13 @@ Each file is written to a temporary file in --dir, checked, then renamed: a corr
 never reaches its destination. A file already there with the same sha256 is not downloaded
 again; a different one fails, unless --force replaces it.
 
+A file of transfer.download-ranges-threshold-mb or more (a setting of the config file, 1 GiB by
+default) is downloaded by ranges of 64 MiB, over --connections connections. A
+range cut in the middle is taken up where it stopped. After a failure or an interruption, the
+.<name>.part file and its state stay in --dir: the same command downloads only the missing
+ranges, unless --no-resume. A server that does not serve ranges sends the file in one piece.
+A threshold of 0 disables the ranges.
+
 --extract extracts each downloaded archive (tar.gz or zip) into --dir once every file is
 checked. Only directories and regular files are extracted: a link, or an entry that would
 land outside --dir, fails. The archive is kept. An entry already in --dir fails, unless
@@ -193,7 +205,7 @@ by --certificate-identity (or --certificate-identity-regexp) with --certificate-
   localrectl download billing-agent --all --dry-run`,
 		Aliases: []string{"downloader", "product-download"},
 		Args:    downloadArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			printer := logging.From(cmd.Context())
 			cfg := config.From(cmd.Context())
 			if cfg == nil {
@@ -209,15 +221,8 @@ by --certificate-identity (or --certificate-identity-regexp) with --certificate-
 				version = args[1]
 			}
 
-			// Ctrl+C or SIGTERM cancels the requests, so the command returns and its deferred
-			// cleanup runs. Once caught, the signals get their default action back.
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			go func() {
-				<-ctx.Done()
-				stop()
-			}()
-			cmd.SetContext(ctx)
+			finish := interruptible(cmd)
+			defer finish(&err)
 
 			downloader := newDownloaderCmd(cfg, printer, flags, productName, version)
 			defer downloader.removeTemps()
@@ -243,6 +248,8 @@ by --certificate-identity (or --certificate-identity-regexp) with --certificate-
 	flagSet.BoolVar(&flags.force, "force", false, "Replace a file of the destination that differs from the downloaded one, or an extracted entry")
 	flagSet.BoolVar(&flags.dryRun, "dry-run", false, "Show what would be downloaded, without downloading anything")
 	flagSet.BoolVar(&flags.noVerify, "no-verify", false, "Skip the sha256 check (not recommended)")
+	flagSet.IntVar(&flags.connections, "connections", 4, fmt.Sprintf("Connections of a large file, downloaded by ranges, from 1 to %d", config.MaxConnections))
+	flagSet.BoolVar(&flags.noResume, "no-resume", false, "Download a large file again from its start, instead of resuming a former download")
 	flagSet.BoolVar(&flags.extract, "extract", false, "Extract the downloaded archives into --dir once checked; the archives are kept")
 	flagSet.BoolVar(&flags.verifySignature, "verify-signature", false, "Check the Sigstore signature of the checksums file with cosign, then each file against it")
 	flagSet.StringVar(&flags.key, "key", "", "Public key of the signer, for --verify-signature")
@@ -518,12 +525,22 @@ func (d *downloaderCmd) download(ctx context.Context, number, total int, artifac
 	}
 
 	progress := newProgressBar(d.printer.Err, label, d.printer.UseColor())
-	partPath, size, checksum, err := d.fetchFile(ctx, artifact.Name, destDir, progress)
+	var partPath, checksum string
+	var size, resumedBytes int64
+	if threshold, enabled := d.rangesThreshold(); enabled && artifact.Size >= threshold {
+		partPath, size, checksum, resumedBytes, err = d.fetchRanges(ctx, artifact, destDir, progress)
+	} else {
+		partPath, size, checksum, err = d.fetchFile(ctx, artifact.Name, destDir, progress)
+	}
 	if err == nil && verify {
-		err = checkDownload(artifact, size, checksum)
+		if err = checkDownload(artifact, size, checksum); err != nil {
+			forgetResume(partPath)
+		}
 	}
 	if err == nil {
-		err = install(partPath, target, artifact.Kind)
+		if err = install(partPath, target, artifact.Kind); err == nil {
+			forgetResume(partPath)
+		}
 	}
 	if err != nil {
 		progress.Fail()
@@ -531,7 +548,7 @@ func (d *downloaderCmd) download(ctx context.Context, number, total int, artifac
 	}
 	progress.Done()
 
-	file.Size, file.Sha256, file.Status, file.Verified = size, checksum, statusDownloaded, verify
+	file.Size, file.Sha256, file.Status, file.Verified, file.ResumedBytes = size, checksum, statusDownloaded, verify, resumedBytes
 	return file, nil
 }
 

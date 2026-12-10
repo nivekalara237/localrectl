@@ -26,6 +26,10 @@ var (
 	envPrefix         = "LOCAL_REGISTRY"
 )
 
+// MaxConnections bounds the connections of one transfer (--connections), and the idle
+// connections the HTTP client keeps per host.
+const MaxConnections = 16
+
 var (
 	configSearchDirs = []string{
 		"/etc/" + build.GetBuildInfo().Name,
@@ -46,11 +50,23 @@ var nestedFlags = map[string]string{
 	"server.ca-file":      "server-ca-file",
 }
 
+// fileOnlyKeys are the settings of the config file and the environment that no flag gives.
+var fileOnlyKeys = []string{"transfer.upload-session-threshold-mb", "transfer.download-ranges-threshold-mb"}
+
+// DefaultTransferThresholdMB is the default size, in MiB, from which a file is uploaded by
+// session and downloaded by ranges: 1 GiB. A threshold of 0 disables the transfer.
+const DefaultTransferThresholdMB = 1024
+
+// MaxTransferThresholdMB is the largest transfer threshold, 1 PiB: its size in bytes stays an
+// int64.
+const MaxTransferThresholdMB = 1 << 30
+
 // Keys are the settings, in the order 'localrectl config' prints them.
 var Keys = []string{
 	"server.url", "server.upload-token", "server.ca-file",
 	"output", "retries", "timeout", "no-color", "verbose", "quiet",
 	"exit-code",
+	"transfer.upload-session-threshold-mb", "transfer.download-ranges-threshold-mb",
 }
 
 // Config is the resolved configuration of one run. Each LoadConfig builds its own: nothing is
@@ -118,6 +134,9 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 
 	// The defaults that no flag gives: the other ones are the flag defaults, shown by --help.
 	v.SetDefault("server.url", "http://localhost:8077")
+	for _, k := range fileOnlyKeys {
+		v.SetDefault(k, DefaultTransferThresholdMB)
+	}
 	v.SetEnvPrefix(envPrefix)
 	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_", ".", "_"))
 	v.AutomaticEnv()
@@ -236,6 +255,8 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 	cfg.Retries = iint("retries")
 	cfg.Timeout = iint("timeout")
 	cfg.ExitCode = iint("exit-code")
+	cfg.Transfer.UploadSessionThresholdMB = iint("transfer.upload-session-threshold-mb")
+	cfg.Transfer.DownloadRangesThresholdMB = iint("transfer.download-ranges-threshold-mb")
 
 	if len(errs) > 0 {
 		return c, usageError{errors.Join(errs...)}
@@ -325,6 +346,17 @@ func validate(cfg *AppUntypedConfig) error {
 	if cfg.ExitCode < 0 || cfg.ExitCode > 125 {
 		return usagef("exit-code %d must be between 0 and 125", cfg.ExitCode)
 	}
+	for _, threshold := range []struct {
+		name string
+		mb   int
+	}{
+		{"transfer.upload-session-threshold-mb", cfg.Transfer.UploadSessionThresholdMB},
+		{"transfer.download-ranges-threshold-mb", cfg.Transfer.DownloadRangesThresholdMB},
+	} {
+		if threshold.mb < 0 || threshold.mb > MaxTransferThresholdMB {
+			return usagef("%s must be between 0 (disabled) and %d MiB, not %d", threshold.name, MaxTransferThresholdMB, threshold.mb)
+		}
+	}
 
 	if cfg.Server.BaseUrl != "" {
 		ur, err := url.Parse(cfg.Server.BaseUrl)
@@ -380,7 +412,7 @@ func fileKeys(fs *pflag.FlagSet) (keys []string) {
 	for k := range nestedFlags {
 		keys = append(keys, k)
 	}
-	return keys
+	return append(keys, fileOnlyKeys...)
 }
 
 // ExpandPath replaces $VAR and ${VAR} by their value, and a leading ~ by the home directory.
@@ -430,6 +462,8 @@ func (c *Config) HttpClient() *httpclient.Client {
 	if c.Server.CaFile != "" {
 		opts = append(opts, httpclient.WithTLSCACertFile(c.Server.CaFile))
 	}
+	// After the CA file, which sets the transport: a transfer may use up to 16 connections.
+	opts = append(opts, httpclient.WithMaxIdleConnectionsPerHost(MaxConnections))
 	c.httpClient = httpclient.NewClientHttp(opts...)
 	return c.httpClient
 }

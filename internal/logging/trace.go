@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 )
@@ -19,13 +20,28 @@ const Redacted = "[REDACTED]"
 
 // NewLogger writes on w at opts.Level(), in JSON with -o json so that a CI can parse it too.
 // The value of an attribute named like a secret (token, authorization, password) is never
-// written.
+// written, and a duration is written as "1.234s" in both formats.
 func NewLogger(w io.Writer, opts Options) *slog.Logger {
-	ho := &slog.HandlerOptions{Level: opts.Level(), ReplaceAttr: redact}
+	ho := &slog.HandlerOptions{Level: opts.Level(), ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		return readableDuration(redact(groups, a))
+	}}
 	if opts.Format == JSON {
 		return slog.New(slog.NewJSONHandler(w, ho))
 	}
 	return slog.New(slog.NewTextHandler(w, ho))
+}
+
+// readableDuration writes a duration as "1.234s", to the millisecond, instead of nanoseconds in
+// JSON.
+func readableDuration(a slog.Attr) slog.Attr {
+	if a.Value.Kind() != slog.KindDuration {
+		return a
+	}
+	duration := a.Value.Duration()
+	if duration >= time.Millisecond {
+		duration = duration.Round(time.Millisecond)
+	}
+	return slog.String(a.Key, duration.String())
 }
 
 func redact(_ []string, a slog.Attr) slog.Attr {

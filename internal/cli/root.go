@@ -1,7 +1,11 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/nivekalara237/localrectl/config"
 	"github.com/nivekalara237/localrectl/internal/logging"
@@ -57,7 +61,7 @@ func NewRootCommand() *cobra.Command {
 }
 
 // ExitCode is the exit code of the process for err, the error of cmd run by ExecuteC: 0 without
-// an error, 2 for a usage error, else the exit-code setting. A configuration that failed to
+// an error, 2 for a usage error, 130 after Ctrl+C or SIGTERM, else the exit-code setting. A configuration that failed to
 // load has no setting: 1.
 func ExitCode(cmd *cobra.Command, err error) int {
 	if err == nil {
@@ -66,10 +70,39 @@ func ExitCode(cmd *cobra.Command, err error) int {
 	if config.IsUsageError(err) {
 		return 2
 	}
+	if errors.Is(err, errInterrupted) {
+		return interruptedExitCode
+	}
 	if cmd != nil {
 		if cfg := config.From(cmd.Context()); cfg != nil {
 			return cfg.ExitCode
 		}
 	}
 	return 1
+}
+
+// errInterrupted is the error of a command stopped by Ctrl+C or SIGTERM.
+var errInterrupted = errors.New("interrupted")
+
+// interruptedExitCode is the exit code of a shell for a process stopped by SIGINT.
+const interruptedExitCode = 130
+
+// interruptible makes Ctrl+C or SIGTERM cancel the context of cmd, so the command returns and
+// its deferred cleanup runs. Once caught, the signals get their default action back: a second
+// Ctrl+C stops the command at once. The returned finish, deferred with the error of the
+// command, turns that error into errInterrupted when a signal stopped the command.
+func interruptible(cmd *cobra.Command) (finish func(err *error)) {
+	parent := cmd.Context()
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	cmd.SetContext(ctx)
+	return func(err *error) {
+		if *err != nil && ctx.Err() != nil && parent.Err() == nil {
+			*err = errInterrupted
+		}
+		stop()
+	}
 }

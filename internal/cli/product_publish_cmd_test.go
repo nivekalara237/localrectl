@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+
+	"github.com/nivekalara237/localrectl/config"
 )
 
 // fullServer is a fake server for the whole publish command: the product schema, the GET of
@@ -465,5 +469,64 @@ func TestPublishCommandNothingToPublish(t *testing.T) {
 	}
 	if len(srv.sent()) != 0 {
 		t.Errorf("sent %v with nothing to publish", srv.sent())
+	}
+}
+
+func TestPublishCommandInvalidNames(t *testing.T) {
+	isolate(t)
+	srv := newFullServer(t, http.StatusNotFound)
+	root, productCard := publishDir(t)
+	write(t, filepath.Join(root, "timiz (2).zip"), "z")
+	write(t, filepath.Join(root, "été.txt"), "e")
+
+	r := publish(t, srv.URL, "--root", root, "--product-file", productCard, "--version", "1.2.0")
+	if !config.IsUsageError(r.err) {
+		t.Fatalf("err = %v, want a usage error", r.err)
+	}
+	if msg := r.err.Error(); !strings.Contains(msg, `"timiz (2).zip"`) || !strings.Contains(msg, `"été.txt"`) {
+		t.Errorf("err = %v, want every invalid name", r.err)
+	}
+	if len(srv.sent()) != 0 {
+		t.Errorf("sent %v with an invalid name", srv.sent())
+	}
+
+	r = publish(t, srv.URL, "--root", root, "--product-file", productCard, "--version", "1.2.0", "--exclude-match", "*[ é]*")
+	if r.err != nil {
+		t.Errorf("err = %v, the invalid names are excluded", r.err)
+	}
+}
+
+func TestPublishCommandInterrupted(t *testing.T) {
+	isolate(t)
+	root, productCard := publishDir(t)
+	putStarted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == productSchemaPath:
+			_, _ = io.WriteString(w, productSchema)
+		case r.Method == http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			// Read first: the server notices the client gone, and ends r.Context(), only then.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	go func() {
+		<-putStarted
+		_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+	}()
+
+	r := publish(t, srv.URL, "--root", root, "--product-file", productCard, "--version", "1.2.0")
+	if !errors.Is(r.err, errInterrupted) {
+		t.Fatalf("err = %v, want %v", r.err, errInterrupted)
+	}
+	if got := ExitCode(r.cmd, r.err); got != interruptedExitCode {
+		t.Errorf("ExitCode = %d, want %d", got, interruptedExitCode)
 	}
 }

@@ -94,6 +94,9 @@ func newConfigView(cfg *config.Config) configView {
 		"verbose":             cfg.Verbose,
 		"quiet":               cfg.Quiet,
 		"exit-code":           cfg.ExitCode,
+
+		"transfer.upload-session-threshold-mb":  cfg.Transfer.UploadSessionThresholdMB,
+		"transfer.download-ranges-threshold-mb": cfg.Transfer.DownloadRangesThresholdMB,
 	}
 	view := configView{Settings: []setting{{"config", orNil(cfg.File()), cfg.Source("config")}}}
 	for _, k := range config.Keys {

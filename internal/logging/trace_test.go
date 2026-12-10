@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewLoggerFormat(t *testing.T) {
@@ -32,6 +33,25 @@ func TestNewLoggerFormat(t *testing.T) {
 				t.Errorf("text record = %q", got)
 			}
 		})
+	}
+}
+
+func TestNewLoggerDurations(t *testing.T) {
+	var buf bytes.Buffer
+	NewLogger(&buf, Options{Format: JSON}).Info("part sent", "duration", 30443123456*time.Nanosecond, "short", 1500*time.Nanosecond)
+
+	var rec map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec["duration"] != "30.443s" || rec["short"] != "1.5µs" {
+		t.Errorf("record = %v, want readable durations", rec)
+	}
+
+	buf.Reset()
+	NewLogger(&buf, Options{Format: Text}).Info("request", "duration", 678502708*time.Nanosecond)
+	if !strings.Contains(buf.String(), "duration=679ms") {
+		t.Errorf("text record = %q", buf.String())
 	}
 }
 

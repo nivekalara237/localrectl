@@ -415,7 +415,7 @@ func TestNoValidateWarns(t *testing.T) {
 	card := writeAsset(t, "name: billing\n")
 	var errb bytes.Buffer
 	log := logging.NewPrinter(io.Discard, &errb, logging.Options{NoColor: true}).Logger()
-	f := publishFlags{noValidate: true, productFile: card, version: "1.2.0", parallel: 1, compressSubdirType: "tar.gz"}
+	f := publishFlags{noValidate: true, productFile: card, version: "1.2.0", parallel: 1, connections: 1, compressSubdirType: "tar.gz"}
 
 	// No server: the checks would fail to fetch the rules.
 	if err := f.validateFlags(log, context.Background(), nil); err != nil {

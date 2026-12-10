@@ -9,7 +9,7 @@ Rules for agents:
 - Use `-o json` to parse a result. The result is on stdout; progress bars, logs and errors are on stderr.
 - Never pass the upload token on the command line: set `LOCAL_REGISTRY_UPLOAD_TOKEN`. `localrectl` never prints it.
 - Use `--dry-run` on `publish` and `download` to see what would happen without sending or writing anything.
-- Exit codes: `0` success, `1` failure (or the value of `--exit-code`), `2` bad use of the command (unknown flag, missing argument, wrong setting).
+- Exit codes: `0` success, `1` failure (or the value of `--exit-code`), `2` bad use of the command (unknown flag, missing argument, wrong setting), `130` `publish` or `download` interrupted by Ctrl+C or SIGTERM (error `interrupted`).
 - `latest` is accepted as a version by `release` and `download`.
 - A published version never changes: publishing it again fails with "already published", unless `--if-exists skip`.
 
@@ -23,6 +23,8 @@ Each setting comes, by priority, from a flag, an environment variable, the confi
 - `-o, --output text|json` / `LOCAL_REGISTRY_OUTPUT`
 - `-v, --verbose`, `-q, --quiet`, `--no-color`
 - `--timeout` (seconds, default 300), `--retries` (default 3), `--exit-code` (default 1)
+- `transfer.upload-session-threshold-mb` / `LOCAL_REGISTRY_TRANSFER_UPLOAD_SESSION_THRESHOLD_MB` (default 1024): size from which `publish` sends a file by upload session, `0` disables the sessions (max 1073741824, 1 PiB); config file and environment only
+- `transfer.download-ranges-threshold-mb` / `LOCAL_REGISTRY_TRANSFER_DOWNLOAD_RANGES_THRESHOLD_MB` (default 1024): size from which `download` fetches a file by ranges, `0` disables the ranges (max 1073741824, 1 PiB); config file and environment only
 - `localrectl config` prints the settings in use and where each one comes from
 
 ## Commands
@@ -54,6 +56,8 @@ Other flags:
 - `--force`: replace a file or an extracted entry that differs. Without it, a different existing file fails; a file with the same sha256 is skipped (`up-to-date`)
 - `--extract`: extract the downloaded tar.gz or zip archives into `--dir`, keeping the archives; links and entries leading outside `--dir` are refused
 - `--no-verify`: skip the sha256 check
+- `--connections N` (1 to 16, default 4): a file of `transfer.download-ranges-threshold-mb` or more (1 GiB by default) is downloaded by ranges over N connections; after a failure or an interruption, the same command resumes it from `.<name>.part` in `--dir`
+- `--no-resume`: download a large file again from its start
 - `--dry-run`
 - `--verify-signature`: verify the Sigstore signature of the release's checksums file with `cosign` (must be in `PATH`), then check each file against that signed file. It needs `--key PUBLIC_KEY`, or `--certificate-identity ID` (or `--certificate-identity-regexp RE`) with `--certificate-oidc-issuer URL`. The signature must be in the Rekor transparency log.
 
@@ -72,7 +76,7 @@ Required: `--product-file registry.yaml`, and `--version X.Y.Z` (except for a go
 Sources of the files:
 
 - a goreleaser build: `--goreleaser-dir dist`, or `--goreleaser-artifacts-file` and `--goreleaser-metadata-file`, or a root folder holding an `artifacts.json`
-- a folder: `-R, --root DIR` (default: current folder), every regular file in it; hidden files are never sent. A subfolder fails unless `--skip-subdirs` or `--compress-subdirs` (`--compress-type tar.gz|zip`)
+- a folder: `-R, --root DIR` (default: current folder), every regular file in it; hidden files are never sent. File names must match `[A-Za-z0-9._-]+`: any other name fails with exit code 2 before anything is sent (rename it, or leave it out with `--exclude`). A subfolder fails unless `--skip-subdirs` or `--compress-subdirs` (`--compress-type tar.gz|zip`)
 
 Other flags:
 
@@ -81,6 +85,7 @@ Other flags:
 - `--latest`: make it the latest version
 - `--if-exists fail|skip`: when the version is already published, fail (default) or succeed without sending
 - `--parallel N`: send up to N files at the same time, 1 (default) to 16; the first failure stops the others and nothing is published
+- `--connections N` (1 to 16, default 4): a file of `transfer.upload-session-threshold-mb` or more (1 GiB by default), and larger than one part (`part_size`), is sent by upload session, in parts over N connections, when the server accepts sessions (`GET /capabilities`); after a failure or an interruption, the same command resumes it (state in `~/.lr/uploads`); `-v` logs the session choice per file, the part size, parts and connections, each part time and speed, and the completion time
 - `--no-semver-standard`: accept a version such as `v1.2.0`
 - `--no-validate`: skip the local checks
 - `--dry-run`
