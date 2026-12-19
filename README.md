@@ -19,7 +19,8 @@ local-registry is a private server where your teams store the versions of their 
 
 - [What localrectl does](#what-localrectl-does)
 - [Install](#install)
-  - [From the GitHub releases](#from-the-github-releases-recommended)
+  - [With the install script](#with-the-install-script-recommended)
+  - [From the GitHub releases](#from-the-github-releases)
   - [With Docker](#with-docker)
   - [From the source code](#from-the-source-code)
 - [Getting started](#getting-started)
@@ -49,9 +50,52 @@ local-registry is a private server where your teams store the versions of their 
 
 ## Install
 
-Choose one of these three ways.
+Choose one of these four ways.
 
-### From the GitHub releases (recommended)
+### With the install script (recommended)
+
+The script installs `localrectl` for you only, without `sudo` or administrator rights. It downloads the latest stable version for your system, checks its sha256, and creates the config file `~/.lr/config` (readable by you only) when you have none yet. It never changes an existing config file, and never writes the upload token.
+
+On Linux or macOS, the binary goes to `~/.local/bin`:
+
+```sh
+curl -fsSL https://get.localregistry.dev/localrectl | sh
+```
+
+Give options after `sh -s --`:
+
+```sh
+curl -fsSL https://get.localregistry.dev/localrectl | sh -s -- --version 0.4.0 --server-url https://registry.example.com
+```
+
+| Option             | Environment variable     | Default                  | What it does                                                         |
+|--------------------|--------------------------|--------------------------|----------------------------------------------------------------------|
+| `--version`        | `LOCALRECTL_VERSION`     | the latest stable        | Version to install, such as `0.4.0`; a prerelease only when named    |
+| `--dir`            | `LOCALRECTL_INSTALL_DIR` | `~/.local/bin`           | Folder of the binary                                                 |
+| `--server-url`     | `LOCALRECTL_SERVER_URL`  | `http://localhost:8077`  | Server written in `~/.lr/config` when the script creates it          |
+
+When the folder is not in your `PATH`, the script prints the line to add to your shell config: it does not change it for you.
+
+On Windows, in PowerShell, the binary goes to `%LOCALAPPDATA%\Programs\localrectl`, which is added to your user `PATH`, and the config file is `%USERPROFILE%\.lr\config`:
+
+```powershell
+irm https://getw.localregistry.dev/localrectl | iex
+```
+
+`irm | iex` takes no option: set the environment variables of the table first, such as `$env:LOCALRECTL_VERSION = "0.4.0"`.
+
+To update `localrectl`, run the script again: it replaces the binary and keeps your config file.
+
+To uninstall it, delete the binary, and the config folder if you no longer need it:
+
+```sh
+rm ~/.local/bin/localrectl
+rm -r ~/.lr        # the config file and the state of interrupted uploads
+```
+
+On Windows, delete the folder `%LOCALAPPDATA%\Programs\localrectl`, remove it from your user `PATH` (Settings > System > About > Advanced system settings > Environment Variables), and delete `%USERPROFILE%\.lr` if you no longer need it.
+
+### From the GitHub releases
 
 Each version is on the [releases page](https://github.com/nivekalara237/localrectl/releases), for Linux, macOS and Windows, on `amd64` (Intel, AMD) and `arm64` (Apple Silicon, ARM servers).
 
