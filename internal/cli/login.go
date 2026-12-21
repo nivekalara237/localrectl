@@ -25,6 +25,12 @@ import (
 // whoamiEndpoint answers who the credentials of a request are: it always needs them.
 const whoamiEndpoint = "/whoami"
 
+// isTerminalDescriptor and readTerminalPassword reach the terminal: tests replace them.
+var (
+	isTerminalDescriptor = term.IsTerminal
+	readTerminalPassword = term.ReadPassword
+)
+
 // loginFlags are the flags of 'localrectl login'.
 type loginFlags struct {
 	method        string
@@ -221,7 +227,7 @@ func askBasic(input loginInput) (auth.Method, []config.Setting, error) {
 		password = strings.TrimSuffix(strings.TrimSuffix(string(content), "\n"), "\r")
 	case isTerminal:
 		_, _ = fmt.Fprint(input.prompt, "Password: ")
-		content, err := term.ReadPassword(terminal)
+		content, err := readTerminalPassword(terminal)
 		_, _ = fmt.Fprintln(input.prompt)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read the password: %w", err)
@@ -248,7 +254,7 @@ func terminalOf(in io.Reader) (int, bool) {
 		return 0, false
 	}
 	descriptor := int(file.Fd())
-	return descriptor, term.IsTerminal(descriptor)
+	return descriptor, isTerminalDescriptor(descriptor)
 }
 
 // checkCredentials asks the server who credentials are, with GET /whoami. A server without

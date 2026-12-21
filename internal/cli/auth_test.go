@@ -215,3 +215,10 @@ func TestBasicUsernameWithoutPassword(t *testing.T) {
 		t.Errorf("--server-basic-password: err = %v, want an unknown flag", r.err)
 	}
 }
+
+func TestServerMessageWithoutJSON(t *testing.T) {
+	resp := &http.Response{Status: "401 Unauthorized", Body: io.NopCloser(strings.NewReader("<html>no</html>"))}
+	if got := serverMessage(resp); got != "401 Unauthorized" {
+		t.Errorf("serverMessage() = %q, want the status", got)
+	}
+}

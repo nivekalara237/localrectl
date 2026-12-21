@@ -89,7 +89,8 @@ func readDocument(path string) (*yaml.Node, error) {
 }
 
 // writeDocument replaces the config file at path with document, in mode 600: the new content is
-// written next to it, then renamed, so that a failure never leaves half a file.
+// written next to it, in a file that os.CreateTemp makes in mode 600, then renamed, so that a
+// failure never leaves half a file.
 func writeDocument(path string, document *yaml.Node) error {
 	var content bytes.Buffer
 	encoder := yaml.NewEncoder(&content)
@@ -110,10 +111,6 @@ func writeDocument(path string, document *yaml.Node) error {
 		return err
 	}
 	defer func() { _ = os.Remove(temporary.Name()) }()
-	if err := temporary.Chmod(0o600); err != nil {
-		_ = temporary.Close()
-		return err
-	}
 	if _, err := temporary.Write(content.Bytes()); err != nil {
 		_ = temporary.Close()
 		return err

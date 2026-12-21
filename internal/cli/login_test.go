@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,10 +20,16 @@ import (
 // runWithInput runs localrectl with stdin.
 func runWithInput(t *testing.T, stdin string, args ...string) result {
 	t.Helper()
+	return runWithReader(t, strings.NewReader(stdin), args...)
+}
+
+// runWithReader runs localrectl with stdin read from stdin.
+func runWithReader(t *testing.T, stdin io.Reader, args ...string) result {
+	t.Helper()
 	var out, errb bytes.Buffer
 	root := NewRootCommand()
 	root.SetArgs(args)
-	root.SetIn(strings.NewReader(stdin))
+	root.SetIn(stdin)
 	root.SetOut(&out)
 	root.SetErr(&errb)
 	cmd, err := root.ExecuteC()
@@ -312,4 +320,159 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return content
+}
+
+// fakeTerminal makes the next login see a terminal: stdin holds lines, and the password typed
+// without echo is password, or passwordErr.
+func fakeTerminal(t *testing.T, lines, password string, passwordErr error) *os.File {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(writer, lines); err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.Close()
+	t.Cleanup(func() { _ = reader.Close() })
+
+	savedIsTerminal, savedReadPassword := isTerminalDescriptor, readTerminalPassword
+	isTerminalDescriptor = func(int) bool { return true }
+	readTerminalPassword = func(int) ([]byte, error) { return []byte(password), passwordErr }
+	t.Cleanup(func() { isTerminalDescriptor, readTerminalPassword = savedIsTerminal, savedReadPassword })
+	return reader
+}
+
+func TestLoginFromTheTerminal(t *testing.T) {
+	isolate(t)
+	s := newWhoamiServer(t, http.StatusOK)
+	stdin := fakeTerminal(t, " "+basicUsername+" \n", basicPassword, nil)
+	r := runWithReader(t, stdin, "login", "--server-url", s.URL, "--retries", "0")
+	if r.err != nil {
+		t.Fatalf("login: %v\n%s", r.err, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "Username: ") || !strings.Contains(r.stderr, "Password: ") {
+		t.Errorf("no prompt:\n%s", r.stderr)
+	}
+	if got, _ := s.authorization("GET " + whoamiEndpoint); got != basicHeader {
+		t.Errorf("/whoami received Authorization %q, want the Basic credentials", got)
+	}
+	checkNoSecret(t, r.stdout+r.stderr)
+}
+
+func TestLoginTerminalErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closed      bool
+		passwordErr error
+		args        []string
+		want        string
+	}{
+		{"password unreadable", false, errors.New("no tty"), []string{"-u", basicUsername}, "read the password: no tty"},
+		{"username unreadable", true, nil, nil, "file already closed"},
+		{"stdin unreadable", true, nil, []string{"-u", basicUsername, "--password-stdin"}, "read the password from stdin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			s := newWhoamiServer(t, http.StatusOK)
+			stdin := fakeTerminal(t, "", basicPassword, tc.passwordErr)
+			if tc.closed {
+				_ = stdin.Close()
+			}
+			r := runWithReader(t, stdin, append([]string{"login", "--server-url", s.URL}, tc.args...)...)
+			if r.err == nil || !strings.Contains(r.err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q", r.err, tc.want)
+			}
+			if _, found := s.authorization("GET " + whoamiEndpoint); found {
+				t.Error("the server was asked")
+			}
+		})
+	}
+}
+
+func TestLoginUnknownIdentity(t *testing.T) {
+	isolate(t)
+	s := newAuthServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) })
+	r := runLogin(t, s, basicPassword)
+	if r.err == nil || !strings.Contains(r.err.Error(), "does not say who the credentials are") {
+		t.Errorf("err = %v", r.err)
+	}
+	if _, err := os.Stat(userConfig(t)); !os.IsNotExist(err) {
+		t.Errorf("unchecked credentials are saved: %v", err)
+	}
+}
+
+// blockConfigDirectory makes ~/.lr a file, so that ~/.lr/config can be neither read nor written.
+func blockConfigDirectory(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Dir(userConfig(t)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoginCannotSave(t *testing.T) {
+	isolate(t)
+	blockConfigDirectory(t)
+	s := newWhoamiServer(t, http.StatusOK)
+	r := runLogin(t, s, basicPassword)
+	if r.err == nil || !strings.Contains(r.err.Error(), "save the credentials in "+userConfig(t)) {
+		t.Errorf("err = %v", r.err)
+	}
+}
+
+func TestLogoutCannotRemove(t *testing.T) {
+	isolate(t)
+	blockConfigDirectory(t)
+	r := run(t, "logout")
+	if r.err == nil || !strings.Contains(r.err.Error(), "remove the credentials from "+userConfig(t)) {
+		t.Errorf("err = %v", r.err)
+	}
+}
+
+func TestLogoutText(t *testing.T) {
+	isolate(t)
+	path := userConfig(t)
+	if err := config.SetServerSection(path, "basic", []config.Setting{{Key: "username", Value: "u"}, {Key: "password", Value: "cA=="}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustRun(t, "logout"); r.stdout != "Credentials removed from "+path+"\n" {
+		t.Errorf("stdout = %q", r.stdout)
+	}
+}
+
+func TestLoginWithoutHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the home directory does not come from HOME")
+	}
+	isolate(t)
+	t.Setenv("HOME", "")
+	discard := slog.New(slog.DiscardHandler)
+	input := loginInput{flags: loginFlags{method: "basic", username: basicUsername, passwordStdin: true},
+		cfg: &config.Config{}, in: strings.NewReader(basicPassword), prompt: io.Discard}
+	if _, err := login(t.Context(), input, discard); err == nil {
+		t.Error("login without a home succeeded")
+	}
+	if _, err := logout(discard); err == nil {
+		t.Error("logout without a home succeeded")
+	}
+}
+
+func TestLoginWithoutRoot(t *testing.T) {
+	cmd := newLoginCommand()
+	cmd.SetArgs(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "not loaded") {
+		t.Errorf("Execute() = %v, want a 'not loaded' error", err)
+	}
+}
+
+func TestSameFile(t *testing.T) {
+	dir := t.TempDir()
+	if !sameFile(filepath.Join(dir, "missing"), filepath.Join(dir, "sub", "..", "missing")) {
+		t.Error("the same missing path is not the same file")
+	}
+	if sameFile(filepath.Join(dir, "a"), filepath.Join(dir, "b")) {
+		t.Error("two missing paths are the same file")
+	}
 }

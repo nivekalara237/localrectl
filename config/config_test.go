@@ -11,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nivekalara237/localrectl/internal/auth"
 	"github.com/nivekalara237/localrectl/internal/logging"
 	"github.com/spf13/pflag"
 )
@@ -747,6 +749,23 @@ func TestConfig_HttpClient(t *testing.T) {
 		}
 	})
 
+	t.Run("credentials", func(t *testing.T) {
+		t.Parallel()
+		authorizations := make(chan string, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			authorizations <- r.Header.Get("Authorization")
+		}))
+		t.Cleanup(srv.Close)
+		resp, err := newTestConfig(srv.URL).HttpClientFor(auth.Token{Value: "abc"}).Get(context.Background(), "/a", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got := <-authorizations; got != "Bearer abc" {
+			t.Errorf("Authorization = %q, want the credentials of the method", got)
+		}
+	})
+
 	t.Run("other host", func(t *testing.T) {
 		t.Parallel()
 		srv, _ := countingServer(t, false)
@@ -859,5 +878,19 @@ func TestLoadConfigTransferThresholds(t *testing.T) {
 		if err == nil || !IsUsageError(err) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, want %q", value, err, want)
 		}
+	}
+}
+
+func TestUserConfigFile(t *testing.T) {
+	home := isolate(t)
+	if path, err := UserConfigFile(); err != nil || path != filepath.Join(home, ".lr", "config") {
+		t.Errorf("UserConfigFile() = %q, %v, want %s", path, err, filepath.Join(home, ".lr", "config"))
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	t.Setenv("HOME", "")
+	if _, err := UserConfigFile(); err == nil {
+		t.Error("UserConfigFile() without a home succeeded")
 	}
 }
