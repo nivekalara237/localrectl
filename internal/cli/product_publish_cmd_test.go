@@ -368,7 +368,7 @@ func TestPublishCommandWithoutToken(t *testing.T) {
 	root, productCard := publishDir(t)
 
 	r := run(t, "publish", "billing", "--server-url", srv.URL, "--root", root, "--product-file", productCard, "--version", "1.2.0")
-	if r.err == nil || !strings.Contains(r.err.Error(), "no upload token") {
+	if !errors.Is(r.err, errNoCredentials) {
 		t.Errorf("err = %v", r.err)
 	}
 }

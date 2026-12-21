@@ -224,8 +224,8 @@ func TestVersionsRequest(t *testing.T) {
 	if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/bb-vcs-plugin/index" {
 		t.Fatalf("requests = %+v, want one GET /bb-vcs-plugin/index", reqs)
 	}
-	if reqs[0].Auth != "" {
-		t.Errorf("the index received Authorization %q: reading it needs no token", reqs[0].Auth)
+	if reqs[0].Auth != "Bearer "+token {
+		t.Errorf("the index received Authorization %q, want the upload token: the server may protect its reads", reqs[0].Auth)
 	}
 }
 

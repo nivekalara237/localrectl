@@ -105,6 +105,9 @@ const fullFile = `server:
   url: https://registry.example.com/
   upload-token: "0123456789abcdef"
   ca-file: /etc/ssl/ca.pem
+  basic:
+    username: publisher
+    password: "cGE6c3Mgd29yZA=="
 timeout: 60
 retries: 5
 output: json
@@ -168,6 +171,7 @@ func TestLoadConfigFile(t *testing.T) {
 			BaseUrl:     "https://registry.example.com",
 			UploadToken: "0123456789abcdef",
 			CaFile:      "/etc/ssl/ca.pem",
+			Basic:       BasicConf{Username: "publisher", Password: "pa:ss word"},
 		},
 		Timeout:  60,
 		Retries:  5,
@@ -268,6 +272,44 @@ func TestLoadConfigSecretFromEnv(t *testing.T) {
 	}
 	if c.Server.CaFile != "/ca.pem" || c.Source("server.ca-file") != "env LOCAL_REGISTRY_CA_FILE" {
 		t.Errorf("ca-file %q from %q", c.Server.CaFile, c.Source("server.ca-file"))
+	}
+}
+
+func TestLoadConfigBasicFromEnv(t *testing.T) {
+	isolate(t)
+	t.Setenv("LOCAL_REGISTRY_UPLOAD_TOKEN", "1234567890")
+	t.Setenv("LOCAL_REGISTRY_BASIC_USERNAME", "publisher")
+	t.Setenv("LOCAL_REGISTRY_BASIC_PASSWORD", "s3cret:é")
+	c, _ := mustLoad(t)
+
+	if c.Server.Basic.Username != "publisher" || c.Source("server.basic.username") != "env LOCAL_REGISTRY_BASIC_USERNAME" {
+		t.Errorf("username %q from %q", c.Server.Basic.Username, c.Source("server.basic.username"))
+	}
+	if c.Server.Basic.Password != "s3cret:é" || c.Source("server.basic.password") != "env LOCAL_REGISTRY_BASIC_PASSWORD" {
+		t.Errorf("password from %q", c.Source("server.basic.password"))
+	}
+	if method := c.Auth(); method == nil || method.Name() != "basic" {
+		t.Errorf("Auth() = %v, want basic: it wins over the upload token", method)
+	}
+}
+
+func TestLoadConfigBasicUsernameFlag(t *testing.T) {
+	isolate(t)
+	t.Setenv("LOCAL_REGISTRY_BASIC_PASSWORD", "s3cret")
+	c, _ := mustLoad(t, "--server-basic-username", "publisher")
+	if c.Server.Basic.Username != "publisher" || c.Source("server.basic.username") != "flag" {
+		t.Errorf("username %q from %q", c.Server.Basic.Username, c.Source("server.basic.username"))
+	}
+}
+
+func TestLoadConfigAuth(t *testing.T) {
+	isolate(t)
+	if c, _ := mustLoad(t); c.Auth() != nil {
+		t.Errorf("Auth() = %v, want none", c.Auth())
+	}
+	t.Setenv("LOCAL_REGISTRY_UPLOAD_TOKEN", "1234567890")
+	if c, _ := mustLoad(t); c.Auth() == nil || c.Auth().Name() != "token" {
+		t.Errorf("Auth() = %v, want token", c.Auth())
 	}
 }
 
@@ -376,6 +418,16 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"unknown nested setting", "server:\n  token: x\n", nil, []string{`unknown setting "server.token"`}},
 		{"unquoted token", "server:\n  upload-token: 8888800000000000000000000001111111111188888888888888\n", nil,
 			[]string{"server.upload-token: read as a float64", "quote it"}},
+		{"username without password", "server:\n  basic:\n    username: publisher\n", nil,
+			[]string{"server.basic.username is set without server.basic.password"}},
+		{"password without username", "server:\n  basic:\n    password: \"eA==\"\n", nil,
+			[]string{"server.basic.password is set without server.basic.username"}},
+		{"colon in username", "server:\n  basic:\n    username: a:b\n    password: \"eA==\"\n", nil,
+			[]string{"server.basic.username cannot hold ':'"}},
+		{"password in clear", "server:\n  basic:\n    username: a\n    password: \"not base64!\"\n", nil,
+			[]string{"server.basic.password must be the base64 of the password", "localrectl login"}},
+		{"unquoted password", "server:\n  basic:\n    username: a\n    password: 1234\n", nil,
+			[]string{"server.basic.password: read as a int", "quote it"}},
 		{"bad int", "retries: abc\n", nil, []string{`retries: "abc" is not a whole number`}},
 		{"bad bool", "verbose: maybe\n", nil, []string{"verbose:"}},
 		{"bad string", "output:\n  a: 1\n", nil, []string{"output:"}},
@@ -418,7 +470,7 @@ func TestLoadConfigErrors(t *testing.T) {
 }
 
 func TestLoadConfigTokenPermissions(t *testing.T) {
-	const warning = "the config file holds the upload token but is readable by other users"
+	const warning = "the config file holds a secret but is readable by other users"
 	for _, tc := range []struct {
 		name    string
 		content string
@@ -428,6 +480,8 @@ func TestLoadConfigTokenPermissions(t *testing.T) {
 		{"token readable by others", "server:\n  upload-token: \"abc\"\n", 0o644, true},
 		{"token readable by the group", "server:\n  upload-token: \"abc\"\n", 0o640, true},
 		{"token private", "server:\n  upload-token: \"abc\"\n", 0o600, false},
+		{"password readable by others", "server:\n  basic:\n    username: a\n    password: \"Yg==\"\n", 0o644, true},
+		{"password private", "server:\n  basic:\n    username: a\n    password: \"Yg==\"\n", 0o600, false},
 		{"no token", "retries: 1\n", 0o644, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,6 +634,8 @@ func TestAddFlags(t *testing.T) {
 		"server-url":          "LOCAL_REGISTRY_URL",
 		"server-upload-token": "LOCAL_REGISTRY_UPLOAD_TOKEN",
 		"server-ca-file":      "LOCAL_REGISTRY_CA_FILE",
+
+		"server-basic-username": "LOCAL_REGISTRY_BASIC_USERNAME",
 	} {
 		if f := fs.Lookup(name); f == nil || !strings.HasSuffix(f.Usage, " - env["+env+"]") {
 			t.Errorf("--%s does not name %s", name, env)

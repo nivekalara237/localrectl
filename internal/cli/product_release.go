@@ -112,6 +112,9 @@ func (r *productReleaseCmd) runProductRelease(cmd *cobra.Command, productName, v
 		return nil, errors.New(productName + " or " + version + " not found")
 	}
 
+	if err := readRefusal(resp, r.config.Auth()); err != nil {
+		return nil, fmt.Errorf("fetch the product release from %s: %s: %w", reqURL, resp.Status, err)
+	}
 	if !httpclient.IsSuccess(resp) {
 		d, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 		r.log.DebugContext(ctx, "response", "url", reqURL, "body", string(d))

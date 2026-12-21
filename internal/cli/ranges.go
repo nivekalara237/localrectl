@@ -397,7 +397,7 @@ func (t *rangeTransfer) fetchRange(ctx context.Context, offset, end int64) (int6
 	case http.StatusNotFound:
 		return 0, &rangeError{resp.StatusCode, errors.New("not found on the server")}
 	default:
-		return 0, &rangeError{resp.StatusCode, serverRefusal(resp)}
+		return 0, &rangeError{resp.StatusCode, serverRefusal(resp, t.d.cfg.Auth())}
 	}
 	if from, ok := contentRangeStart(resp.Header.Get("Content-Range")); !ok || from != offset {
 		return 0, errRangesRefused

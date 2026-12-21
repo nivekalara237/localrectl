@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nivekalara237/localrectl/internal/auth"
 	"github.com/nivekalara237/localrectl/internal/build"
 	"github.com/nivekalara237/localrectl/internal/httpclient"
 	"github.com/nivekalara237/localrectl/internal/logging"
@@ -20,7 +22,7 @@ import (
 )
 
 var (
-	AppHomeDir        = "$HOME/.lr"
+	AppHomeDir        = "~/.lr"
 	AppUser           = "local-registry"
 	AppConfigFileName = AppHomeDir + "/config"
 	envPrefix         = "LOCAL_REGISTRY"
@@ -48,7 +50,14 @@ var nestedFlags = map[string]string{
 	"server.url":          "server-url",
 	"server.upload-token": "server-upload-token",
 	"server.ca-file":      "server-ca-file",
+
+	"server.basic.username": "server-basic-username",
 }
+
+// basicPasswordKey is the password of the Basic authentication: from the config file, as the
+// base64 of its UTF-8 bytes, or from the environment, in clear; never from a flag, which other
+// users see with ps.
+const basicPasswordKey = "server.basic.password"
 
 // fileOnlyKeys are the settings of the config file and the environment that no flag gives.
 var fileOnlyKeys = []string{"transfer.upload-session-threshold-mb", "transfer.download-ranges-threshold-mb"}
@@ -63,7 +72,7 @@ const MaxTransferThresholdMB = 1 << 30
 
 // Keys are the settings, in the order 'localrectl config' prints them.
 var Keys = []string{
-	"server.url", "server.upload-token", "server.ca-file",
+	"server.url", "server.upload-token", "server.basic.username", basicPasswordKey, "server.ca-file",
 	"output", "retries", "timeout", "no-color", "verbose", "quiet",
 	"exit-code",
 	"transfer.upload-session-threshold-mb", "transfer.download-ranges-threshold-mb",
@@ -137,6 +146,7 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 	for _, k := range fileOnlyKeys {
 		v.SetDefault(k, DefaultTransferThresholdMB)
 	}
+	v.SetDefault(basicPasswordKey, "")
 	v.SetEnvPrefix(envPrefix)
 	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_", ".", "_"))
 	v.AutomaticEnv()
@@ -151,6 +161,8 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 	v.MustBindEnv("server.url", envPrefix+"_URL")
 	v.MustBindEnv("server.upload-token", envPrefix+"_UPLOAD_TOKEN")
 	v.MustBindEnv("server.ca-file", envPrefix+"_CA_FILE")
+	v.MustBindEnv("server.basic.username", envPrefix+"_BASIC_USERNAME")
+	v.MustBindEnv(basicPasswordKey, envPrefix+"_BASIC_PASSWORD")
 
 	explicitPath, err := ExpandPath(v.GetString("config"))
 	if err != nil {
@@ -192,9 +204,9 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 				return c, usagef("config file %s: unknown setting %q", file, k)
 			}
 		}
-		if v.InConfig("server.upload-token") {
+		if v.InConfig("server.upload-token") || v.InConfig(basicPasswordKey) {
 			if info, err := os.Stat(file); err == nil && info.Mode().Perm()&0o077 != 0 {
-				notes.Warn("the config file holds the upload token but is readable by other users",
+				notes.Warn("the config file holds a secret but is readable by other users",
 					"file", file, "mode", info.Mode().Perm().String(), "fix", "chmod 600 "+file)
 			}
 		}
@@ -248,6 +260,16 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 	cfg.Server.BaseUrl = path("server.url")
 	cfg.Server.UploadToken = secret("server.upload-token")
 	cfg.Server.CaFile = path("server.ca-file")
+	cfg.Server.Basic.Username = str("server.basic.username")
+	cfg.Server.Basic.Password = secret(basicPasswordKey)
+	if c.Source(basicPasswordKey) == "config file" {
+		password, err := base64.StdEncoding.DecodeString(cfg.Server.Basic.Password)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s must be the base64 of the password, such as printf '%%s' 'the-password' | base64, "+
+				"or run 'localrectl login'", basicPasswordKey))
+		}
+		cfg.Server.Basic.Password = string(password)
+	}
 	cfg.Output = str("output")
 	cfg.NoColor = boolean("no-color")
 	cfg.Verbose = boolean("verbose")
@@ -264,11 +286,21 @@ func LoadConfig(fs *pflag.FlagSet, notes *logging.Notes) (*Config, error) {
 	if err := validate(cfg); err != nil {
 		return c, err
 	}
-	// The source only, never the value: one of them is the upload token.
+	// The source only, never the value: some of them are secrets.
 	for _, k := range Keys {
 		notes.Debug("setting", "key", k, "source", c.Source(k))
 	}
 	return c, nil
+}
+
+// Auth returns the authentication method of the settings, or nil when none is set: the Basic
+// username and password win over the upload token.
+func (c *Config) Auth() auth.Method {
+	return auth.Select(auth.Credentials{
+		UploadToken:   c.Server.UploadToken,
+		BasicUsername: c.Server.Basic.Username,
+		BasicPassword: c.Server.Basic.Password,
+	})
 }
 
 // File is the config file read, or "" when there was none.
@@ -358,6 +390,10 @@ func validate(cfg *AppUntypedConfig) error {
 		}
 	}
 
+	if err := auth.CheckBasic(cfg.Server.Basic.Username, cfg.Server.Basic.Password); err != nil {
+		return usageError{err}
+	}
+
 	if cfg.Server.BaseUrl != "" {
 		ur, err := url.Parse(cfg.Server.BaseUrl)
 		if err != nil || (ur.Scheme != "http" && ur.Scheme != "https") || ur.Host == "" ||
@@ -376,6 +412,7 @@ func AddFlags(fs *pflag.FlagSet) {
 	fs.String("server-url", "", "Local Registry Server Base URL")
 	fs.String("server-upload-token", "", "Local Registry Token for secure upload")
 	fs.String("server-ca-file", "", "Local Registry CA file for internal HTTPS")
+	fs.String("server-basic-username", "", "Username of the Basic authentication (password: LOCAL_REGISTRY_BASIC_PASSWORD)")
 
 	fs.Bool("no-color", false, "Output without color")
 	fs.Int("retries", 3, "News attempts against network 5xx error (3 by default)")
@@ -389,6 +426,7 @@ func AddFlags(fs *pflag.FlagSet) {
 			"server-url",
 			"server-upload-token",
 			"server-ca-file",
+			"server-basic-username",
 		}, flag.Name) {
 			s := strings.TrimPrefix(flag.Name, "server-")
 			flag.Usage += fmt.Sprintf(" - env[%s]", envName(s))
@@ -412,7 +450,7 @@ func fileKeys(fs *pflag.FlagSet) (keys []string) {
 	for k := range nestedFlags {
 		keys = append(keys, k)
 	}
-	return append(keys, fileOnlyKeys...)
+	return append(append(keys, fileOnlyKeys...), basicPasswordKey)
 }
 
 // ExpandPath replaces $VAR and ${VAR} by their value, and a leading ~ by the home directory.
@@ -441,10 +479,24 @@ func ExpandPath(p string) (string, error) {
 	return p, nil
 }
 
+// UserConfigFile returns the config file of the current user, ~/.lr/config: the one 'localrectl
+// login' writes.
+func UserConfigFile() (string, error) {
+	path, err := ExpandPath(AppConfigFileName)
+	return filepath.FromSlash(path), err
+}
+
+// HttpClient returns the HTTP client of the server, which sends the credentials of Auth.
 func (c *Config) HttpClient() *httpclient.Client {
-	if c.httpClient != nil {
-		return c.httpClient
+	if c.httpClient == nil {
+		c.httpClient = c.HttpClientFor(c.Auth())
 	}
+	return c.httpClient
+}
+
+// HttpClientFor returns a new HTTP client of the server that sends the credentials of method,
+// none when it is nil: login checks credentials that are not saved yet.
+func (c *Config) HttpClientFor(method auth.Method) *httpclient.Client {
 	var opts []httpclient.Option
 	opts = append(opts,
 		httpclient.WithBaseURL(c.Server.BaseUrl),
@@ -462,8 +514,10 @@ func (c *Config) HttpClient() *httpclient.Client {
 	if c.Server.CaFile != "" {
 		opts = append(opts, httpclient.WithTLSCACertFile(c.Server.CaFile))
 	}
+	if method != nil {
+		opts = append(opts, httpclient.WithAuthorization(method.Authorization))
+	}
 	// After the CA file, which sets the transport: a transfer may use up to 16 connections.
 	opts = append(opts, httpclient.WithMaxIdleConnectionsPerHost(MaxConnections))
-	c.httpClient = httpclient.NewClientHttp(opts...)
-	return c.httpClient
+	return httpclient.NewClientHttp(opts...)
 }

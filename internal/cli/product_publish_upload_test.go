@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -264,7 +265,7 @@ func TestPublishCallWithoutToken(t *testing.T) {
 	srv, requests := newPublishServer(t, "", http.StatusOK)
 	p, _ := newUploadCmd(t, srv.URL, "", 0)
 
-	if err := p.httpPublishCall(context.Background()); err == nil || !strings.Contains(err.Error(), "no upload token") {
+	if err := p.httpPublishCall(context.Background()); !errors.Is(err, errNoCredentials) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(*requests) != 0 {

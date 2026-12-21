@@ -33,6 +33,9 @@ func NewRootCommand() *cobra.Command {
 			}
 			cmd.SetContext(ctx)
 			notes.Flush(p.Logger())
+			if err == nil {
+				warnCredentialsInClear(cmd, cfg, p)
+			}
 			return err
 		},
 	}
@@ -51,6 +54,8 @@ func NewRootCommand() *cobra.Command {
 		newProductsCommand(),
 		newProductPublishCommand(),
 		newProductDownloaderCommand(),
+		newLoginCommand(),
+		newLogoutCommand(),
 	)
 
 	config.AddFlags(root.PersistentFlags())
@@ -58,6 +63,20 @@ func NewRootCommand() *cobra.Command {
 	logging.AddLogArgs(root.PersistentFlags())
 
 	return root
+}
+
+// sendsNoCredentials is the annotation of the commands that send no credentials to the server.
+const sendsNoCredentials = "sends-no-credentials"
+
+// warnCredentialsInClear warns when the credentials of cfg go over plain http to another
+// machine, unless cmd sends none.
+func warnCredentialsInClear(cmd *cobra.Command, cfg *config.Config, p *logging.Printer) {
+	method := cfg.Auth()
+	if method == nil || cmd.Annotations[sendsNoCredentials] != "" || !sendsCredentialsInClear(cfg.Server.BaseUrl) {
+		return
+	}
+	p.Logger().Warn("the credentials are sent in clear: server.url is not https",
+		"url", cfg.Server.BaseUrl, "method", method.Name())
 }
 
 // ExitCode is the exit code of the process for err, the error of cmd run by ExecuteC: 0 without

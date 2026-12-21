@@ -21,7 +21,14 @@ type TransferConf struct {
 }
 
 type ServerConf struct {
-	BaseUrl     string `json:"url" yaml:"url"`
-	UploadToken string `json:"upload_token" yaml:"upload_token"`
-	CaFile      string `json:"ca_file" yaml:"ca_file"`
+	BaseUrl     string    `json:"url" yaml:"url"`
+	UploadToken string    `json:"upload_token" yaml:"upload_token"`
+	CaFile      string    `json:"ca_file" yaml:"ca_file"`
+	Basic       BasicConf `json:"basic" yaml:"basic"`
+}
+
+// BasicConf holds the username and password of the Basic authentication.
+type BasicConf struct {
+	Username string `json:"username" yaml:"username"`
+	Password string `json:"password" yaml:"password"`
 }

@@ -256,7 +256,7 @@ func TestPostValidateRejectsBadRootArtifacts(t *testing.T) {
 	}
 }
 
-func TestSendsTokenInClear(t *testing.T) {
+func TestSendsCredentialsInClear(t *testing.T) {
 	for url, want := range map[string]bool{
 		"https://registry.example.com": false,
 		"http://localhost:8077":        false,
@@ -266,14 +266,14 @@ func TestSendsTokenInClear(t *testing.T) {
 		"http://10.0.0.5":              true,
 		"::not a url":                  false,
 	} {
-		if got := sendsTokenInClear(url); got != want {
-			t.Errorf("sendsTokenInClear(%s) = %v, want %v", url, got, want)
+		if got := sendsCredentialsInClear(url); got != want {
+			t.Errorf("sendsCredentialsInClear(%s) = %v, want %v", url, got, want)
 		}
 	}
 }
 
-func TestPublishWarnsTokenInClear(t *testing.T) {
-	// The test server listens on 127.0.0.1: no warning (sendsTokenInClear checks the others).
+func TestPublishWarnsCredentialsInClear(t *testing.T) {
+	// The test server listens on 127.0.0.1: no warning (sendsCredentialsInClear checks the others).
 	srv := newRegistryServer(t, http.StatusNotFound, "")
 	p, cmd, errb := newPublishRun(t, srv.URL, token, fail)
 	if _, err := p.processPublish(cmd); err != nil {
