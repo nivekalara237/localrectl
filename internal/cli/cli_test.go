@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -98,14 +99,16 @@ func TestConfigText(t *testing.T) {
 	r := mustRun(t, "config", "--config", file)
 
 	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
-	if len(lines) != 2+len(config.Keys) {
-		t.Fatalf("%d lines, want a header and %d settings:\n%s", len(lines), 1+len(config.Keys), r.stdout)
+	if len(lines) != 3+len(config.Keys) {
+		t.Fatalf("%d lines, want a header and %d settings:\n%s", len(lines), 2+len(config.Keys), r.stdout)
 	}
 	for i, want := range [][]string{
 		{"SETTING", "VALUE", "SOURCE"},
 		{"config", file, "flag"},
 		{"server.url", "https://r.example.com", "config", "file"},
 		{"server.upload-token", "abcdefg*****", "config", "file"},
+		{"server.basic.username", "-", "default"},
+		{"server.basic.password", "-", "default"},
 		{"server.ca-file", "-", "default"},
 		{"output", "text", "default"},
 		{"retries", "5", "config", "file"},
@@ -119,6 +122,33 @@ func TestConfigText(t *testing.T) {
 	}
 	if r.stderr != "" {
 		t.Errorf("stderr = %q, want nothing for a 0600 file", r.stderr)
+	}
+}
+
+func TestConfigBasic(t *testing.T) {
+	isolate(t)
+	const password = "pa:ss-wörd"
+	file := writeConfig(t, "server:\n  upload-token: \""+token+"\"\n  basic:\n    username: publisher\n    password: \""+base64.StdEncoding.EncodeToString([]byte(password))+"\"\n", 0o600)
+	r := mustRun(t, "config", "--config", file)
+
+	values := map[string]string{}
+	for _, line := range strings.Split(r.stdout, "\n") {
+		if fields := strings.Fields(line); len(fields) >= 2 {
+			values[fields[0]] = fields[1]
+		}
+	}
+	for name, want := range map[string]string{
+		"server.basic.username": "publisher",
+		"server.basic.password": "*****",
+		"auth":                  "basic",
+	} {
+		if values[name] != want {
+			t.Errorf("%s = %q, want %q:\n%s", name, values[name], want, r.stdout)
+		}
+	}
+	output := r.stdout + r.stderr
+	if strings.Contains(output, password) || strings.Contains(output, "pa:ss") || strings.Contains(output, base64.StdEncoding.EncodeToString([]byte(password))) {
+		t.Error("the password is printed")
 	}
 }
 
@@ -147,8 +177,8 @@ func TestConfigJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil {
 		t.Fatalf("stdout is not JSON: %v\n%s", err, r.stdout)
 	}
-	if len(got.Settings) != 1+len(config.Keys) {
-		t.Errorf("%d settings, want %d", len(got.Settings), 1+len(config.Keys))
+	if len(got.Settings) != 2+len(config.Keys) {
+		t.Errorf("%d settings, want %d", len(got.Settings), 2+len(config.Keys))
 	}
 	for _, tc := range []struct {
 		name   string

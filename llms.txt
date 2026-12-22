@@ -1,13 +1,14 @@
 # localrectl
 
-> `localrectl` is the command-line client of local-registry, a private server that stores the versions of internal deliverables (binaries, archives, any file). It reads products, versions and releases, downloads and checks files, validates product cards, and publishes new versions. Reading needs no token; publishing needs an upload token.
+> `localrectl` is the command-line client of local-registry, a private server that stores the versions of internal deliverables (binaries, archives, any file). It reads products, versions and releases, downloads and checks files, validates product cards, and publishes new versions. Reading needs no credentials, unless the server protects its reads; publishing needs a username and password, or an upload token.
 
 Usage: `localrectl <command> [args] [flags]`. Every command accepts `--help`.
 
 Rules for agents:
 
 - Use `-o json` to parse a result. The result is on stdout; progress bars, logs and errors are on stderr.
-- Never pass the upload token on the command line: set `LOCAL_REGISTRY_UPLOAD_TOKEN`. `localrectl` never prints it.
+- Never pass a secret on the command line: set `LOCAL_REGISTRY_BASIC_USERNAME` and `LOCAL_REGISTRY_BASIC_PASSWORD`, or `LOCAL_REGISTRY_UPLOAD_TOKEN`; `login --password-stdin` reads the password on stdin. `localrectl` never prints them.
+- On a 401, the error says what the server asks for (a username and password, or the upload token) and what to set.
 - Use `--dry-run` on `publish` and `download` to see what would happen without sending or writing anything.
 - Exit codes: `0` success, `1` failure (or the value of `--exit-code`), `2` bad use of the command (unknown flag, missing argument, wrong setting), `130` `publish` or `download` interrupted by Ctrl+C or SIGTERM (error `interrupted`).
 - `latest` is accepted as a version by `release` and `download`.
@@ -18,14 +19,16 @@ Rules for agents:
 Each setting comes, by priority, from a flag, an environment variable, the config file (`--config`, else `config`, `config.yaml` or `config.yml` in `/etc/localrectl/`, `~/.lr/`, then the current folder), then the default.
 
 - `--server-url` / `LOCAL_REGISTRY_URL` / `server.url`: server address, default `http://localhost:8077`
-- `LOCAL_REGISTRY_UPLOAD_TOKEN` / `server.upload-token`: upload token, needed only by `publish`
+- `LOCAL_REGISTRY_UPLOAD_TOKEN` / `server.upload-token`: upload token (`Authorization: Bearer`)
+- `--server-basic-username` / `LOCAL_REGISTRY_BASIC_USERNAME` / `server.basic.username`, and `LOCAL_REGISTRY_BASIC_PASSWORD` (in clear) / `server.basic.password` (base64 of the password, in the config file) (no flag): username and password (`Authorization: Basic`); they win over the upload token. The username cannot hold `:`; one without the other is exit code 2
+- The credentials are sent with every request to the host of `server.url` only, reads included, for a server started with `--anonymous-read=false`. A warning is logged when they go over `http` to another machine
 - `--server-ca-file` / `LOCAL_REGISTRY_CA_FILE` / `server.ca-file`: CA certificate for an internal HTTPS server
 - `-o, --output text|json` / `LOCAL_REGISTRY_OUTPUT`
 - `-v, --verbose`, `-q, --quiet`, `--no-color`
 - `--timeout` (seconds, default 300), `--retries` (default 3), `--exit-code` (default 1)
 - `transfer.upload-session-threshold-mb` / `LOCAL_REGISTRY_TRANSFER_UPLOAD_SESSION_THRESHOLD_MB` (default 1024): size from which `publish` sends a file by upload session, `0` disables the sessions (max 1073741824, 1 PiB); config file and environment only
 - `transfer.download-ranges-threshold-mb` / `LOCAL_REGISTRY_TRANSFER_DOWNLOAD_RANGES_THRESHOLD_MB` (default 1024): size from which `download` fetches a file by ranges, `0` disables the ranges (max 1073741824, 1 PiB); config file and environment only
-- `localrectl config` prints the settings in use and where each one comes from
+- `localrectl config` prints the settings in use and where each one comes from; its last setting, `auth`, is the method sent: `basic`, `token` or `none`
 
 ## Commands
 
@@ -37,6 +40,8 @@ Each setting comes, by priority, from a flag, an environment variable, the confi
 - `validate <registry.yaml>`: check a product card against the server's schema. `--artifacts dist/artifacts.json` also checks a goreleaser `artifacts.json`. JSON: `{"product": {"status", "mistakes": [{"key", "message"}]}, "artifacts": {...}}`.
 - `download <product> [version]`: download files of a version (default `latest`) and check each sha256. See below.
 - `publish <product>`: send the files of a new version, then publish it. See below.
+- `login`: check a username and password with the server (`GET /whoami`), then save them in `~/.lr/config` (mode 600, password in base64, other settings kept), only when the server accepts them. Flags: `-u, --username`, `--password-stdin` (else asked without echo on a terminal), `--method basic`. Refused credentials, or a server without `/whoami`, save nothing. JSON: `{"server", "method", "name", "scopes", "file"}`.
+- `logout`: remove the credentials saved by `login` from `~/.lr/config`. JSON: `{"file", "removed"}`.
 - `config`, `version`, `completion bash|zsh|fish|powershell`.
 
 ## download
@@ -71,7 +76,7 @@ localrectl download billing-agent --verify-signature --key cosign.pub
 
 ## publish
 
-Required: `--product-file registry.yaml`, and `--version X.Y.Z` (except for a goreleaser build whose `metadata.json` gives the version). Needs the upload token, except with `--dry-run`.
+Required: `--product-file registry.yaml`, and `--version X.Y.Z` (except for a goreleaser build whose `metadata.json` gives the version). Needs credentials (username and password, or upload token), except with `--dry-run`.
 
 Sources of the files:
 
@@ -100,11 +105,11 @@ localrectl publish billing-agent --goreleaser-dir dist --product-file registry.y
 ## Docs
 
 - [README](https://github.com/nivekalara237/localrectl/blob/master/README.md): install, configuration, every command with examples
-- [local-registry documentation](https://local-registry.nivekaa.com): the server, its API and the product card format
+- [local-registry documentation](https://docs.localregistry.dev): the server, its API and the product card format
 - [local-registry repository](https://github.com/nivekalara237/local-registry)
 
 ## Optional
 
 - [Releases](https://github.com/nivekalara237/localrectl/releases): binaries for Linux, macOS and Windows, with a checksums file
 - [Docker image](https://hub.docker.com/r/nivekalara237/localrectl): `docker run --rm -e LOCAL_REGISTRY_URL=... nivekalara237/localrectl ping`
-- [artifacts.json schema](https://local-registry.nivekaa.com/schemas/artifacts.schema.json)
+- [artifacts.json schema](https://docs.localregistry.dev/schemas/artifacts.schema.json)

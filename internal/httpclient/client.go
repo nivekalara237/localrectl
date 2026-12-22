@@ -78,7 +78,11 @@ type Client struct {
 	cache          Cache
 	allowSubdomain bool
 	hasTlsEnabled  bool
+	authorization  AuthorizationFunc
 }
+
+// AuthorizationFunc returns the value of the Authorization header of a request.
+type AuthorizationFunc func(ctx context.Context) (string, error)
 
 func isArrayOrSlice(value any) bool {
 	return isArray(value) || isSlice(value)
@@ -135,6 +139,14 @@ func WithTimeout(d time.Duration) Option {
 func WithDefaultHeader(key, value string) Option {
 	return func(c *Client) {
 		c.headers.Set(key, value)
+	}
+}
+
+// WithAuthorization sends the Authorization header given by authorization on the requests to
+// the host of the base URL only: never to another host, nor to one of its subdomains.
+func WithAuthorization(authorization AuthorizationFunc) Option {
+	return func(c *Client) {
+		c.authorization = authorization
 	}
 }
 
@@ -297,6 +309,13 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if c.authorization != nil && c.baseURL != nil && strings.EqualFold(reqURL.Host, c.baseURL.Host) {
+		value, err := c.authorization(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", value)
 	}
 
 	// A streamed transfer may last longer than the timeout of the client: only ctx stops it.

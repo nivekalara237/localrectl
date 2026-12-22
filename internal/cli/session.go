@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nivekalara237/localrectl/internal/auth"
 	"github.com/nivekalara237/localrectl/internal/httpclient"
 )
 
@@ -459,14 +460,12 @@ func (p *publishCmd) endSession(ctx context.Context, session *uploadSession, sta
 	}
 }
 
-// sessionCall sends a request of the upload sessions, with the upload token and without the
+// sessionCall sends a request of the upload sessions, with the credentials and without the
 // retries of the client, and decodes a successful answer into out when given.
 func (p *publishCmd) sessionCall(ctx context.Context, method, endpoint string, opts *httpclient.RequestOptions, out any) error {
-	token, err := p.uploadToken()
-	if err != nil {
+	if err := requireCredentials(p.cfg.Auth()); err != nil {
 		return err
 	}
-	opts.Headers = append(opts.Headers, httpclient.NewRequestOption("Authorization", "Bearer "+token))
 	opts.NoRetry = true
 	resp, err := p.cfg.HttpClient().Do(ctx, method, endpoint, opts)
 	if err != nil {
@@ -477,7 +476,7 @@ func (p *publishCmd) sessionCall(ctx context.Context, method, endpoint string, o
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !httpclient.IsSuccess(resp) {
-		return sessionRefusal(resp)
+		return sessionRefusal(resp, p.cfg.Auth())
 	}
 	if out == nil {
 		return nil
@@ -487,7 +486,7 @@ func (p *publishCmd) sessionCall(ctx context.Context, method, endpoint string, o
 
 // sessionRefusal explains a refused request of an upload session: a 404 is a session the
 // server lost; a 409 is a published version, or a session busy for a moment.
-func sessionRefusal(resp *http.Response) error {
+func sessionRefusal(resp *http.Response, method auth.Method) error {
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return &sessionError{resp.StatusCode, errSessionLost}
@@ -501,5 +500,5 @@ func sessionRefusal(resp *http.Response) error {
 		}
 		return &sessionError{resp.StatusCode, fmt.Errorf("%w: %s", errSessionBusy, body.Error)}
 	}
-	return &sessionError{resp.StatusCode, serverRefusal(resp)}
+	return &sessionError{resp.StatusCode, serverRefusal(resp, method)}
 }

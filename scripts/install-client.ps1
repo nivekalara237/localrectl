@@ -76,6 +76,11 @@ server:
   url: "$ServerUrl"
   # The upload token: set LOCAL_REGISTRY_UPLOAD_TOKEN rather than writing it here.
   # upload-token: "your-token"
+  # Or a username and a password: run 'localrectl login', which checks them and saves them here,
+  # the password encoded in base64.
+  # basic:
+  #   username: "publisher"
+  #   password: "base64-of-your-password"
 "@
     [System.IO.File]::WriteAllText($configFile, $content + "`n")
 

@@ -506,14 +506,14 @@ func TestSessionRefusal(t *testing.T) {
 	answer := func(status int, message string) *http.Response {
 		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":%q}`, message)))}
 	}
-	if err := sessionRefusal(answer(http.StatusNotFound, "upload session not found")); !strings.Contains(err.Error(), errSessionLost.Error()) {
+	if err := sessionRefusal(answer(http.StatusNotFound, "upload session not found"), nil); !strings.Contains(err.Error(), errSessionLost.Error()) {
 		t.Errorf("404: %v", err)
 	}
-	busy := sessionRefusal(answer(http.StatusConflict, "part 3 is being uploaded"))
+	busy := sessionRefusal(answer(http.StatusConflict, "part 3 is being uploaded"), nil)
 	if !retryableSessionError(busy) || strings.Contains(busy.Error(), "already published") {
 		t.Errorf("busy 409: %v", busy)
 	}
-	published := sessionRefusal(answer(http.StatusConflict, "version billing/1.2.0 is already published and cannot be changed"))
+	published := sessionRefusal(answer(http.StatusConflict, "version billing/1.2.0 is already published and cannot be changed"), nil)
 	if retryableSessionError(published) || !strings.Contains(published.Error(), errAlreadyPublished.Error()) {
 		t.Errorf("published 409: %v", published)
 	}

@@ -308,6 +308,9 @@ func (c *productsCmd) fetchPage(cmd *cobra.Command, query url.Values) (*products
 	c.log.DebugContext(ctx, "request", "method", http.MethodGet, "url", reqURL,
 		"status", resp.StatusCode, "duration", time.Since(start))
 
+	if err := readRefusal(resp, c.cfg.Auth()); err != nil {
+		return nil, fmt.Errorf("%s from %s: %s: %w", c.action, reqURL, resp.Status, err)
+	}
 	if !httpclient.IsSuccess(resp) {
 		d, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 		c.log.DebugContext(ctx, "response", "url", reqURL, "body", string(d))

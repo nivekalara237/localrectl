@@ -24,9 +24,10 @@ type pingResult struct {
 // newPingCommand is a command to ping the local-registry server "localrectl ping -o json"
 func newPingCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:   "ping",
-		Short: "Check the access to the server (GET /healthz)",
-		Args:  noArgs,
+		Use:         "ping",
+		Annotations: map[string]string{sendsNoCredentials: "true"},
+		Short:       "Check the access to the server (GET /healthz)",
+		Args:        noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := logging.From(cmd.Context())
 			cfg := config.From(cmd.Context())

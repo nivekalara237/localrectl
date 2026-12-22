@@ -160,6 +160,9 @@ func (v *productVersionsCmd) runProductVersionsSearch(cmd *cobra.Command, produc
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, errors.New(productName + " not found")
 	}
+	if err := readRefusal(resp, v.config.Auth()); err != nil {
+		return nil, fmt.Errorf("fetch the product versions from %s: %s: %w", reqURL, resp.Status, err)
+	}
 
 	if !httpclient.IsSuccess(resp) {
 		d, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))

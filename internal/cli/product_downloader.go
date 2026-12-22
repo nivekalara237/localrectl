@@ -604,7 +604,7 @@ func (d *downloaderCmd) fetchFile(ctx context.Context, name, destDir string, pro
 		return "", 0, "", fmt.Errorf("download %s: not found on the server", name)
 	}
 	if !httpclient.IsSuccess(resp) {
-		return "", 0, "", fmt.Errorf("download %s: %w", name, serverRefusal(resp))
+		return "", 0, "", fmt.Errorf("download %s: %w", name, serverRefusal(resp, d.cfg.Auth()))
 	}
 
 	part, err := os.CreateTemp(destDir, "."+name+".part-*")

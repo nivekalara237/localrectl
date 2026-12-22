@@ -70,7 +70,7 @@ var (
 // productSchemaPath is where the server publishes the JSON schema of the product cards.
 const productSchemaPath = "/registry/json-schema"
 
-const artifactsSchemaHelp = "https://local-registry.nivekaa.com/schemas/artifacts.schema.json"
+const artifactsSchemaHelp = "https://docs.localregistry.dev/schemas/artifacts.schema.json"
 
 func newValidateProductCommand() *cobra.Command {
 	cmd := cobra.Command{

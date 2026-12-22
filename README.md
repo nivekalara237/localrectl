@@ -13,7 +13,7 @@
 local-registry is a private server where your teams store the versions of their internal deliverables: binaries, archives, configuration bundles, any file. `localrectl` talks to this server for you, from your terminal or from a CI pipeline.
 
 - local-registry repository: https://github.com/nivekalara237/local-registry
-- local-registry documentation: https://local-registry.nivekaa.com
+- local-registry documentation: https://docs.localregistry.dev
 
 ## Table of contents
 
@@ -25,6 +25,7 @@ local-registry is a private server where your teams store the versions of their 
   - [From the source code](#from-the-source-code)
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
+- [Authentication](#authentication)
 - [Commands](#commands)
   - [ping](#ping-check-the-server)
   - [validate](#validate-check-a-product-card)
@@ -34,6 +35,7 @@ local-registry is a private server where your teams store the versions of their 
   - [release](#release-read-a-version)
   - [publish](#publish-send-a-new-version)
   - [download](#download-get-the-files-of-a-version)
+  - [login and logout](#login-and-logout-save-your-credentials)
   - [Other commands](#other-commands)
 - [Exit codes](#exit-codes)
 - [Security](#security)
@@ -44,8 +46,8 @@ local-registry is a private server where your teams store the versions of their 
 
 `localrectl` covers the two sides of local-registry:
 
-- **Reading**: find a product, see its versions, read what a version holds, download its files and check them. No token needed.
-- **Publishing**: check a product card, then send a new version to the server. Sending needs an upload token.
+- **Reading**: find a product, see its versions, read what a version holds, download its files and check them. No credentials needed, unless your server protects its reads.
+- **Publishing**: check a product card, then send a new version to the server. Sending needs credentials: a username and a password, or an upload token (see [Authentication](#authentication)).
 
 
 ## Install
@@ -54,7 +56,7 @@ Choose one of these four ways.
 
 ### With the install script (recommended)
 
-The script installs `localrectl` for you only, without `sudo` or administrator rights. It downloads the latest stable version for your system, checks its sha256, and creates the config file `~/.lr/config` (readable by you only) when you have none yet. It never changes an existing config file, and never writes the upload token.
+The script installs `localrectl` for you only, without `sudo` or administrator rights. It downloads the latest stable version for your system, checks its sha256, and creates the config file `~/.lr/config` (readable by you only) when you have none yet. It never changes an existing config file, and never writes credentials: run `localrectl login` for that.
 
 On Linux or macOS, the binary goes to `~/.local/bin`:
 
@@ -198,7 +200,9 @@ Each setting can come from four places. When a setting is given in several place
 | Flag               | Environment variable          | Config file key       | Default                 | What it does                                                  |
 |--------------------|-------------------------------|-----------------------|-------------------------|---------------------------------------------------------------|
 | `--server-url`     | `LOCAL_REGISTRY_URL`          | `server.url`          | `http://localhost:8077` | Address of the server                                         |
-|                    | `LOCAL_REGISTRY_UPLOAD_TOKEN` | `server.upload-token` |                         | Upload token, needed only to publish                          |
+|                    | `LOCAL_REGISTRY_UPLOAD_TOKEN` | `server.upload-token` |                         | Upload token (see [Authentication](#authentication))          |
+| `--server-basic-username` | `LOCAL_REGISTRY_BASIC_USERNAME` | `server.basic.username` |               | Username (see [Authentication](#authentication))              |
+|                    | `LOCAL_REGISTRY_BASIC_PASSWORD` | `server.basic.password` |                     | Password of the username; never a flag                        |
 | `--server-ca-file` | `LOCAL_REGISTRY_CA_FILE`      | `server.ca-file`      |                         | Certificate of your company, for an internal HTTPS server     |
 | `--config`         | `LOCAL_REGISTRY_CONFIG`       |                       |                         | Config file to read                                           |
 | `-o, --output`     | `LOCAL_REGISTRY_OUTPUT`       | `output`              | `text`                  | `text` to read it, `json` for scripts and `jq`                |
@@ -220,6 +224,9 @@ server:
   url: https://registry.example.com
   upload-token: "your-token"
   ca-file: ~/certs/company-ca.pem
+  basic:
+    username: "publisher"
+    password: "eW91ci1wYXNzd29yZA=="   # base64 of the password: printf '%s' 'your-password' | base64
 output: text
 timeout: 300
 retries: 3
@@ -228,12 +235,31 @@ transfer:
   download-ranges-threshold-mb: 1024
 ```
 
-Always write the token between quotes: without them, a token made only of digits is read as a number and refused.
+Always write the token and the password between quotes: without them, a value made only of digits is read as a number and refused.
+
+In the config file, the password is the base64 of the password, as `localrectl login` writes it; in `LOCAL_REGISTRY_BASIC_PASSWORD`, it is in clear. Base64 only keeps the password from being read at a glance: anyone who can read the file can decode it, so keep the file readable by you only.
 
 To see the settings `localrectl` uses, and where each one comes from:
 
 ```sh
 localrectl config
+```
+
+## Authentication
+
+A server accepts one of two kinds of credentials, and `localrectl` sends them with every request, reads included:
+
+- **A username and a password** (HTTP Basic), when the server is set up with users. The simplest way is `localrectl login`, which checks them with the server and saves them in `~/.lr/config`. In a CI job, use `LOCAL_REGISTRY_BASIC_USERNAME` and `LOCAL_REGISTRY_BASIC_PASSWORD`.
+- **The upload token** (`Bearer`), in `LOCAL_REGISTRY_UPLOAD_TOKEN`. A server with users accepts it too, for the CI.
+
+When both are set, the username and password win. `localrectl config` shows which one is sent, on its last line, `auth`.
+
+By default, a server lets anyone read: credentials are needed only to publish. A server started with `--anonymous-read=false` asks for them on every read too. Without them, or with wrong ones, `localrectl` tells you what the server asks for and what to set.
+
+```sh
+localrectl login --username publisher                      # asks the password, without echo
+LOCAL_REGISTRY_BASIC_USERNAME=publisher LOCAL_REGISTRY_BASIC_PASSWORD="$PASSWORD" \
+  localrectl publish billing-agent --root ./out --version 1.2.0 --product-file registry.yaml
 ```
 
 ## Commands
@@ -242,7 +268,7 @@ Every command accepts `--help`, which shows all its options and more examples.
 
 ### `ping`: check the server
 
-Checks that the server answers, and tells you whether an upload token is set.
+Checks that the server answers, and tells you whether an upload token is set. It sends no credentials: `/healthz` is always public.
 
 ```sh
 localrectl ping
@@ -448,6 +474,23 @@ localrectl download billing-agent --verify-signature \
 
 The signature must be recorded in the Sigstore transparency log (Rekor).
 
+### `login` and `logout`: save your credentials
+
+`login` asks for your username and password, checks them with the server (`GET /whoami`), then saves them in `~/.lr/config`, readable by you only, the password encoded in base64. Your other settings and comments are kept. Only credentials the server accepts are saved: refused ones are not, and neither are those an older server, without `/whoami`, cannot check.
+
+```sh
+# Asks the password, without showing it
+localrectl login --username publisher
+
+# In a script: the password on stdin, never as an option
+printf '%s' "$REGISTRY_PASSWORD" | localrectl login --username publisher --password-stdin
+
+# Remove the saved credentials, and keep the other settings
+localrectl logout
+```
+
+`login` always writes `~/.lr/config`. It warns you when something else wins over it: the `LOCAL_REGISTRY_BASIC_*` variables, or another config file read first (`--config`, `/etc/localrectl/config`).
+
 ### Other commands
 
 - `localrectl config`: show the settings in use, and where each one comes from
@@ -471,10 +514,11 @@ localrectl validate registry.yaml --exit-code 3
 
 ## Security
 
-- **Never type the upload token on the command line.** Anyone on the machine can see it with `ps`, and it stays in the history of your shell. Put it in the `LOCAL_REGISTRY_UPLOAD_TOKEN` variable, or in the config file.
-- **Protect the config file that holds the token**, so that only you can read it: `chmod 600 ~/.lr/config`. `localrectl` warns you when other users can read it.
-- **`localrectl` never shows the token**, not even with `--verbose` or `localrectl config`.
-- **The token is only for publishing.** Reading products and versions needs no token.
+- **Never type the upload token or a password on the command line.** Anyone on the machine can see it with `ps`, and it stays in the history of your shell. That is why the password has no option: use `localrectl login`, the `LOCAL_REGISTRY_BASIC_PASSWORD` or `LOCAL_REGISTRY_UPLOAD_TOKEN` variables, or the config file.
+- **Protect the config file that holds a secret**, so that only you can read it: `chmod 600 ~/.lr/config` (`login` does it for you). `localrectl` warns you when other users can read it.
+- **`localrectl` never shows the token or the password**, not even with `--verbose` or `localrectl config`.
+- **Use `https`.** `localrectl` warns you when it sends credentials over `http` to another machine than yours.
+- **Credentials go only to the server of `server.url`**, never to another host.
 - **To report a vulnerability**, do not open a public issue: use a [private security advisory](https://github.com/nivekalara237/localrectl/security/advisories/new).
 
 ## Contributing

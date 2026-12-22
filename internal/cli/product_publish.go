@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nivekalara237/localrectl/config"
+	"github.com/nivekalara237/localrectl/internal/auth"
 	"github.com/nivekalara237/localrectl/internal/httpclient"
 	"github.com/nivekalara237/localrectl/internal/logging"
 	"github.com/nivekalara237/localrectl/internal/util"
@@ -193,8 +192,10 @@ sha256. The file is read once. After a failure or an interruption, the session i
 ~/.lr/uploads: the same command sends only the parts the server misses. An older server gets
 the file with a single PUT. A threshold of 0 disables the upload sessions.
 
-Publishing needs the upload token: set LOCAL_REGISTRY_UPLOAD_TOKEN, or server.upload-token in
-the config file. --dry-run shows what would be sent, sends nothing and needs no token.
+Publishing needs credentials: a username and a password (localrectl login, or
+LOCAL_REGISTRY_BASIC_USERNAME and LOCAL_REGISTRY_BASIC_PASSWORD), or the upload token
+(LOCAL_REGISTRY_UPLOAD_TOKEN). The username and password win when both are set. --dry-run shows
+what would be sent, sends nothing and needs no credentials.
 
 A published version never changes: publishing it again fails with "already published".`,
 		Example: `  # The files of a directory
@@ -543,8 +544,7 @@ func (p *publishCmd) put(ctx context.Context, no, total int, name, path string) 
 // as a stream, and draws its progress on stderr under label. The server checks the file
 // against checksum, its sha256.
 func (p *publishCmd) httpUpload(ctx context.Context, label, name, path, checksum string) error {
-	token, err := p.uploadToken()
-	if err != nil {
+	if err := requireCredentials(p.cfg.Auth()); err != nil {
 		return err
 	}
 
@@ -563,7 +563,6 @@ func (p *publishCmd) httpUpload(ctx context.Context, label, name, path, checksum
 
 	resp, err := p.cfg.HttpClient().Put(ctx, endpoint, &httpclient.RequestOptions{
 		Headers: []httpclient.OptionParamItem{
-			httpclient.NewRequestOption("Authorization", "Bearer "+token),
 			httpclient.NewRequestOption("X-Checksum-Sha256", checksum),
 		},
 		Body:           f,
@@ -577,7 +576,7 @@ func (p *publishCmd) httpUpload(ctx context.Context, label, name, path, checksum
 	defer func() { _ = resp.Body.Close() }()
 
 	if !httpclient.IsSuccess(resp) {
-		refusal := serverRefusal(resp)
+		refusal := serverRefusal(resp, p.cfg.Auth())
 		if p.pFlags.ifExists == skip && errors.Is(refusal, errAlreadyPublished) {
 			progress.Skip()
 		} else {
@@ -676,14 +675,6 @@ func (p *publishCmd) progress(label string) transferProgress {
 	return newProgressBar(p.printer.Err, label, p.printer.UseColor())
 }
 
-// uploadToken returns the upload token, needed to upload a file and to publish a version.
-func (p *publishCmd) uploadToken() (string, error) {
-	if p.cfg.Server.UploadToken == "" {
-		return "", errors.New("no upload token: set LOCAL_REGISTRY_UPLOAD_TOKEN or server.upload-token in the config file")
-	}
-	return p.cfg.Server.UploadToken, nil
-}
-
 // publishedVersion is the answer of the server to a publish.
 type publishedVersion struct {
 	Product string   `json:"product"`
@@ -696,8 +687,7 @@ type publishedVersion struct {
 // {product}/artifacts/{version}/publish: the server checks them, then makes the version public,
 // and the latest one with --latest.
 func (p *publishCmd) httpPublishCall(ctx context.Context) error {
-	token, err := p.uploadToken()
-	if err != nil {
+	if err := requireCredentials(p.cfg.Auth()); err != nil {
 		return err
 	}
 
@@ -706,13 +696,11 @@ func (p *publishCmd) httpPublishCall(ctx context.Context) error {
 		QueryParams: []httpclient.OptionParamItem{
 			httpclient.NewRequestOption("latest", strconv.FormatBool(p.pFlags.latest)),
 		},
-		Headers: []httpclient.OptionParamItem{
-			httpclient.NewRequestOption("Authorization", "Bearer "+token),
-		},
 		// Publishing is not idempotent: it is retried here, to know when an attempt is a retry.
 		NoRetry: true,
 	}
 	var resp *http.Response
+	var err error
 	attempt := 0
 	for ; ; attempt++ {
 		resp, err = p.cfg.HttpClient().Post(ctx, endpoint, opts)
@@ -733,7 +721,7 @@ func (p *publishCmd) httpPublishCall(ctx context.Context) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if !httpclient.IsSuccess(resp) {
-		refusal := serverRefusal(resp)
+		refusal := serverRefusal(resp, p.cfg.Auth())
 		// The answer of a previous attempt may have been lost after the server published.
 		if attempt > 0 && errors.Is(refusal, errAlreadyPublished) {
 			if published, err := p.isPublished(ctx); err == nil && published {
@@ -756,19 +744,15 @@ func (p *publishCmd) httpPublishCall(ctx context.Context) error {
 // changes.
 var errAlreadyPublished = errors.New("the version is already published")
 
-// serverRefusal explains a refused upload or publish, with the {"error": "..."} message of the
-// server. A 409 wraps errAlreadyPublished.
-func serverRefusal(resp *http.Response) error {
-	var body struct {
-		Error string `json:"error"`
+// serverRefusal explains a refused request, with the {"error": "..."} message of the server,
+// and for a 401 what to set: method is what was sent, nil when nothing was. A 409 wraps
+// errAlreadyPublished.
+func serverRefusal(resp *http.Response, method auth.Method) error {
+	if resp.StatusCode == http.StatusUnauthorized {
+		return unauthorized(resp, method)
 	}
-	msg := resp.Status
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err == nil && body.Error != "" {
-		msg = body.Error
-	}
+	msg := serverMessage(resp)
 	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		return errors.New("the upload token is missing or invalid: " + msg)
 	case http.StatusForbidden:
 		return errors.New("refused by the server: " + msg)
 	case http.StatusConflict:
@@ -777,24 +761,9 @@ func serverRefusal(resp *http.Response) error {
 	return errors.New(msg)
 }
 
-// sendsTokenInClear tells whether the token goes over plain http to another machine: http to
-// localhost or a loopback address stays on this machine.
-func sendsTokenInClear(serverURL string) bool {
-	u, err := url.Parse(serverURL)
-	if err != nil || u.Scheme != "http" {
-		return false
-	}
-	host := u.Hostname()
-	if host == "localhost" {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsLoopback()
-}
-
 // isPublished tells whether the version is already published, with a GET of its release.json:
-// 200 when it is, 404 when it is not (nor the product, before its first version). It needs no
-// token.
+// 200 when it is, 404 when it is not (nor the product, before its first version). It sends the
+// credentials when they are set, for a server whose reads are protected.
 func (p *publishCmd) isPublished(ctx context.Context) (bool, error) {
 	endpoint := fmt.Sprintf(productReleaseEndpoint, p.pName, p.pFlags.version)
 	resp, err := p.cfg.HttpClient().Get(ctx, endpoint, nil)
@@ -813,6 +782,8 @@ func (p *publishCmd) isPublished(ctx context.Context) (bool, error) {
 		return false, nil
 	case httpclient.IsSuccess(resp):
 		return true, nil
+	case resp.StatusCode == http.StatusUnauthorized:
+		return false, fmt.Errorf("check whether %s %s is published: %w", p.pName, p.pFlags.version, unauthorized(resp, p.cfg.Auth()))
 	}
 	return false, fmt.Errorf("check whether %s %s is published: %s", p.pName, p.pFlags.version, resp.Status)
 }
@@ -913,10 +884,6 @@ func (p *publishCmd) processPublish(cmd *cobra.Command) (*summary, error) {
 		}
 		return nil, fmt.Errorf("%s %s: %w: pass --if-exists skip to succeed without sending anything",
 			p.pName, p.pFlags.version, errAlreadyPublished)
-	}
-
-	if !p.pFlags.dryRun && sendsTokenInClear(p.cfg.Server.BaseUrl) {
-		p.log.WarnContext(ctx, "the upload token is sent in clear: server.url is not https", "url", p.cfg.Server.BaseUrl)
 	}
 
 	// Another job may publish the version while this one sends it: with --if-exists skip, the

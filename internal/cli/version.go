@@ -11,7 +11,8 @@ import (
 
 func newVersionCommand() *cobra.Command {
 	return &cobra.Command{
-		Use: "version",
+		Use:         "version",
+		Annotations: map[string]string{sendsNoCredentials: "true"},
 		Aliases: []string{
 			"v",
 		},
